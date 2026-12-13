@@ -13,8 +13,11 @@ pub struct ConnectParams {
     pub username: String,
     pub password: String,
     pub domain: Option<String>,
+    /// Desktop size in remote pixels.
     pub width: u16,
     pub height: u16,
+    /// Display scaling to ask the server for, in percent (100 = none, 200 = Retina).
+    pub scale_percent: u32,
 }
 
 /// Pixels of the remote desktop, BGRA8, row-major, no padding.

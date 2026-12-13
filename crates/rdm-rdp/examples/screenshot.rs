@@ -19,6 +19,7 @@ fn main() -> anyhow::Result<()> {
         domain: None,
         width: 1280,
         height: 800,
+        scale_percent: 100,
     };
 
     let runtime = tokio::runtime::Runtime::new()?;

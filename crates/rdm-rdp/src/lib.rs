@@ -70,10 +70,15 @@ fn build_config(params: &ConnectParams) -> Config {
     Config {
         desktop_size: DesktopSize { width: params.width, height: params.height },
         monitor_layout: None,
-        desktop_scale_factor: 0,
+        // Windows only honours a desktop scale together with a device scale of 100, 140 or 180.
+        desktop_scale_factor: if params.scale_percent > 100 { params.scale_percent.clamp(100, 500) } else { 0 },
         desktop_physical_size: None,
         desktop_orientation: None,
-        device_scale_factor: None,
+        device_scale_factor: match params.scale_percent {
+            0..=100 => None,
+            101..=159 => Some(140),
+            _ => Some(180),
+        },
         monitor_extended_layout: None,
         relative_mouse_input: false,
         enable_tls: true,

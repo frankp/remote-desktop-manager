@@ -249,12 +249,15 @@ impl RdmApp {
     }
 
     fn start_session(&mut self, connection: &Connection, password: String, window: &mut Window, cx: &mut Context<Self>) {
-        // Ask for a desktop that fills the session area of the window as it is now.
+        // Ask for a desktop that fills the session area of the window as it is now, in device
+        // pixels, so the picture is sharp on HiDPI displays.
+        let scale = window.scale_factor().clamp(1., 3.);
         let viewport = window.viewport_size();
-        let width = (f32::from(viewport.width) - SIDEBAR_WIDTH).clamp(800., 3840.) as u16 & !1;
-        let height = (f32::from(viewport.height) - HEADER_HEIGHT - TAB_BAR_HEIGHT - STATUS_BAR_HEIGHT).clamp(600., 2160.)
-            as u16
-            & !1;
+        let logical_width = (f32::from(viewport.width) - SIDEBAR_WIDTH).clamp(800., 3840.);
+        let logical_height =
+            (f32::from(viewport.height) - HEADER_HEIGHT - TAB_BAR_HEIGHT - STATUS_BAR_HEIGHT).clamp(600., 2160.);
+        let width = (logical_width * scale).min(8192.) as u16 & !1;
+        let height = (logical_height * scale).min(8192.) as u16 & !1;
         let params = ConnectParams {
             host: connection.host.clone(),
             port: connection.port,
@@ -263,6 +266,7 @@ impl RdmApp {
             domain: connection.domain.clone(),
             width,
             height,
+            scale_percent: (scale * 100.).round() as u32,
         };
         let handle = rdm_rdp::connect(runtime().handle(), params);
         let trusted = self.library.trusted_certificates.get(&connection.endpoint()).cloned();

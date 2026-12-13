@@ -339,9 +339,11 @@ impl Render for SessionView {
                         if remote.width == 0 || remote.height == 0 {
                             return;
                         }
-                        // Fit inside the view, never enlarging past one remote pixel per point.
+                        // Fit inside the view, never enlarging past one remote pixel per device pixel.
                         let (rw, rh) = (remote.width as f32, remote.height as f32);
-                        let scale = (f32::from(bounds.size.width) / rw).min(f32::from(bounds.size.height) / rh).min(1.);
+                        let scale = (f32::from(bounds.size.width) / rw)
+                            .min(f32::from(bounds.size.height) / rh)
+                            .min(1. / window.scale_factor());
                         let fitted = size(px(rw * scale), px(rh * scale));
                         let origin = point(
                             bounds.origin.x + (bounds.size.width - fitted.width) / 2.,
