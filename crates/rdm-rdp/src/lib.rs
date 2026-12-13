@@ -1,0 +1,272 @@
+//! RDP backend for `rdm-session`, built on IronRDP.
+
+use std::sync::Arc;
+
+use anyhow::{Context as _, Result, bail};
+use ironrdp_connector::{ClientConnector, Config, ConnectionOutcome, Credentials, DesktopSize, ServerName};
+use ironrdp_graphics::image_processing::PixelFormat;
+use ironrdp_input::{Database, MouseButton as RdpButton, MousePosition, Operation, Scancode, WheelRotations};
+use ironrdp_pdu::gcc::{ConnectionType, KeyboardType};
+use ironrdp_pdu::geometry::InclusiveRectangle;
+use ironrdp_pdu::rdp::capability_sets::{MajorPlatformType, RailSupportLevel};
+use ironrdp_pdu::rdp::client_info::{PerformanceFlags, TimezoneInfo};
+use ironrdp_session::image::DecodedImage;
+use ironrdp_session::{ActiveStageBuilder, ActiveStageOutput};
+use ironrdp_tokio::reqwest::ReqwestNetworkClient;
+use ironrdp_tokio::{FramedWrite as _, TokioFramed};
+use rdm_session::{
+    CertificateInfo, ConnectParams, InputEvent, MouseButton, SessionBackend, SessionCommand, SessionEvent,
+    SessionHandle, session_pair,
+};
+use sha2::{Digest as _, Sha256};
+use tokio::net::TcpStream;
+
+/// Starts an RDP session on `runtime` and returns the UI's handle to it.
+pub fn connect(runtime: &tokio::runtime::Handle, params: ConnectParams) -> SessionHandle {
+    // rustls needs one process-wide crypto provider; ignore "already installed".
+    // ring is what IronRDP's HTTP client is built against, so use it everywhere.
+    #[allow(deprecated)]
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let (handle, backend) = session_pair(u32::from(params.width), u32::from(params.height));
+    runtime.spawn(async move {
+        let events = backend.events.clone();
+        let _ = events.send(SessionEvent::Connecting);
+        match run(params, backend).await {
+            Ok(reason) => {
+                let _ = events.send(SessionEvent::Disconnected { reason });
+            }
+            Err(error) => {
+                tracing::error!(?error, "RDP session failed");
+                let _ = events.send(SessionEvent::Failed { error: format!("{error:#}") });
+            }
+        }
+    });
+    handle
+}
+
+fn build_config(params: &ConnectParams) -> Config {
+    Config {
+        desktop_size: DesktopSize { width: params.width, height: params.height },
+        monitor_layout: None,
+        desktop_scale_factor: 0,
+        desktop_physical_size: None,
+        desktop_orientation: None,
+        device_scale_factor: None,
+        monitor_extended_layout: None,
+        relative_mouse_input: false,
+        enable_tls: true,
+        enable_credssp: true,
+        enable_standard_rdp_security: false,
+        credentials: Credentials::UsernamePassword {
+            username: params.username.clone(),
+            password: params.password.clone(),
+        },
+        domain: params.domain.clone(),
+        client_build: 0,
+        client_name: "rdm".to_owned(),
+        keyboard_type: KeyboardType::IBM_ENHANCED,
+        keyboard_subtype: 0,
+        keyboard_functional_keys_count: 12,
+        keyboard_layout: 0,
+        connection_type: ConnectionType::Lan,
+        ime_file_name: String::new(),
+        bitmap: None,
+        dig_product_id: String::new(),
+        client_dir: "C:\\Windows\\System32\\mstscax.dll".to_owned(),
+        alternate_shell: String::new(),
+        work_dir: String::new(),
+        remote_application_mode: false,
+        rail_support_level: RailSupportLevel::empty(),
+        platform: if cfg!(target_os = "macos") {
+            MajorPlatformType::MACINTOSH
+        } else if cfg!(target_os = "windows") {
+            MajorPlatformType::WINDOWS
+        } else {
+            MajorPlatformType::UNIX
+        },
+        hardware_id: None,
+        request_data: None,
+        autologon: true,
+        enable_audio_playback: false,
+        enable_audio_capture: false,
+        performance_flags: PerformanceFlags::default(),
+        license_cache: None,
+        timezone_info: TimezoneInfo::default(),
+        compression_type: None,
+        enable_server_pointer: true,
+        pointer_software_rendering: true,
+        multitransport_flags: None,
+        support_dyn_vc_gfx_protocol: false,
+    }
+}
+
+pub fn fingerprint(der: &[u8]) -> String {
+    Sha256::digest(der).iter().map(|b| format!("{b:02X}")).collect::<Vec<_>>().join(":")
+}
+
+async fn run(params: ConnectParams, backend: SessionBackend) -> Result<String> {
+    let SessionBackend { events, frame_dirty, frame, commands } = backend;
+
+    let tcp = TcpStream::connect((params.host.as_str(), params.port))
+        .await
+        .with_context(|| format!("could not reach {}:{}", params.host, params.port))?;
+    tcp.set_nodelay(true)?;
+    let client_addr = tcp.local_addr()?;
+
+    let mut framed = TokioFramed::new(tcp);
+    let mut connector = ClientConnector::new(build_config(&params), client_addr);
+    let should_upgrade = ironrdp_tokio::connect_begin(&mut framed, &mut connector)
+        .await
+        .context("RDP negotiation failed")?;
+
+    // The callback only runs when the OS trust store rejects the certificate.
+    let prompt_events = events.clone();
+    let prompt_host = params.host.clone();
+    let on_untrusted: ironrdp_tls::CertificateValidationCallback = Arc::new(move |der, _server_name, _endpoint| {
+        let (reply_tx, reply_rx) = flume::bounded(1);
+        let info = CertificateInfo { host: prompt_host.clone(), fingerprint: fingerprint(der), der: der.to_vec() };
+        if prompt_events.send(SessionEvent::CertificatePrompt { info, reply: reply_tx }).is_err() {
+            return false;
+        }
+        reply_rx.recv().unwrap_or(false)
+    });
+    let (tls, certificate) =
+        ironrdp_tls::upgrade_with_certificate_validation_callback(framed.into_inner_no_leftover(), &params.host, on_untrusted)
+            .await
+            .context("TLS handshake failed or the certificate was not trusted")?;
+    let upgraded = ironrdp_tokio::mark_as_upgraded(should_upgrade, &mut connector);
+    let server_public_key = ironrdp_tls::extract_tls_server_public_key(&certificate)
+        .context("server certificate has no public key")?
+        .to_vec();
+
+    let mut framed = TokioFramed::new(tls);
+    let mut network_client = ReqwestNetworkClient::new();
+    let outcome = ironrdp_tokio::connect_finalize(
+        upgraded,
+        connector,
+        &mut framed,
+        &mut network_client,
+        ServerName::new(params.host.clone()),
+        server_public_key,
+        None,
+    )
+    .await
+    .context("sign-in failed")?;
+    let result = match outcome {
+        ConnectionOutcome::Connected(result) => result,
+        ConnectionOutcome::Redirected(_) => bail!("the server redirected the connection, which is not supported yet"),
+    };
+
+    let width = result.desktop_size.width;
+    let height = result.desktop_size.height;
+    {
+        let mut shared = frame.lock().unwrap();
+        *shared = rdm_session::FrameBuffer::new(u32::from(width), u32::from(height));
+    }
+    let _ = events.send(SessionEvent::Connected { width: u32::from(width), height: u32::from(height) });
+
+    let mut image = DecodedImage::new(PixelFormat::BgrA32, width, height);
+    let mut stage = ActiveStageBuilder {
+        static_channels: result.static_channels,
+        user_channel_id: result.user_channel_id,
+        io_channel_id: result.io_channel_id,
+        message_channel_id: result.message_channel_id,
+        share_id: result.share_id,
+        compression_type: result.compression_type,
+        enable_server_pointer: result.enable_server_pointer,
+        pointer_software_rendering: result.pointer_software_rendering,
+    }
+    .build();
+
+    let (mut reader, mut writer) = ironrdp_tokio::split_tokio_framed(framed);
+    let mut input = Database::new();
+
+    loop {
+        let outputs = tokio::select! {
+            pdu = reader.read_pdu() => {
+                let (action, payload) = pdu.context("connection lost")?;
+                stage.process(&mut image, action, &payload, None).context("protocol error")?
+            }
+            command = commands.recv_async() => match command {
+                Ok(SessionCommand::Input(event)) => {
+                    let events = input.apply(std::iter::once(to_operation(event)));
+                    stage.process_fastpath_input(&mut image, &events).context("could not send input")?
+                }
+                Ok(SessionCommand::Disconnect) | Err(_) => {
+                    for output in stage.graceful_shutdown().unwrap_or_default() {
+                        if let ActiveStageOutput::ResponseFrame(bytes) = output {
+                            let _ = writer.write_all(&bytes).await;
+                        }
+                    }
+                    return Ok("Disconnected".to_owned());
+                }
+            },
+        };
+
+        let mut dirty = false;
+        for output in outputs {
+            match output {
+                ActiveStageOutput::ResponseFrame(bytes) => writer.write_all(&bytes).await.context("connection lost")?,
+                ActiveStageOutput::GraphicsUpdate(rect) => {
+                    copy_rect(&image, &rect, &frame);
+                    dirty = true;
+                }
+                ActiveStageOutput::Terminate(reason) => return Ok(reason.description()),
+                ActiveStageOutput::DeactivateAll => {
+                    bail!("the server restarted the session layout, which is not supported yet")
+                }
+                _ => {}
+            }
+        }
+        if dirty {
+            let _ = frame_dirty.try_send(());
+        }
+    }
+}
+
+fn to_operation(event: InputEvent) -> Operation {
+    match event {
+        InputEvent::MouseMove { x, y } => Operation::MouseMove(MousePosition { x, y }),
+        InputEvent::MouseButton { button, pressed } => {
+            let button = match button {
+                MouseButton::Left => RdpButton::Left,
+                MouseButton::Middle => RdpButton::Middle,
+                MouseButton::Right => RdpButton::Right,
+            };
+            if pressed { Operation::MouseButtonPressed(button) } else { Operation::MouseButtonReleased(button) }
+        }
+        InputEvent::Wheel { vertical, delta } => {
+            Operation::WheelRotations(WheelRotations { is_vertical: vertical, rotation_units: delta })
+        }
+        InputEvent::Key { scancode, pressed } => {
+            let scancode = Scancode::from_u16(scancode);
+            if pressed { Operation::KeyPressed(scancode) } else { Operation::KeyReleased(scancode) }
+        }
+        InputEvent::Unicode { ch, pressed } => {
+            if pressed { Operation::UnicodeKeyPressed(ch) } else { Operation::UnicodeKeyReleased(ch) }
+        }
+    }
+}
+
+/// Copies one damaged rectangle from the decoder's image into the shared frame.
+fn copy_rect(image: &DecodedImage, rect: &InclusiveRectangle, frame: &rdm_session::SharedFrame) {
+    let stride = image.stride();
+    let src = image.data();
+    let mut shared = frame.lock().unwrap();
+    let width = shared.width as usize;
+    let height = shared.height as usize;
+    let left = usize::from(rect.left).min(width);
+    let right = (usize::from(rect.right) + 1).min(width);
+    let top = usize::from(rect.top).min(height);
+    let bottom = (usize::from(rect.bottom) + 1).min(height);
+    if left >= right || top >= bottom {
+        return;
+    }
+    for y in top..bottom {
+        let from = y * stride + left * 4;
+        let to = y * width * 4 + left * 4;
+        let len = (right - left) * 4;
+        shared.data[to..to + len].copy_from_slice(&src[from..from + len]);
+    }
+    shared.generation += 1;
+}

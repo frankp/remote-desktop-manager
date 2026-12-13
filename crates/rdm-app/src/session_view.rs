@@ -1,0 +1,343 @@
+//! Shows one remote session: paints its framebuffer and forwards input.
+
+use std::cell::Cell;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::Duration;
+
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::{ActiveTheme as _, Sizable as _};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use rdm_session::{CertificateInfo, InputEvent, MouseButton as RemoteButton, SessionEvent, SessionHandle};
+
+use crate::keymap;
+
+pub enum Status {
+    Connecting,
+    Connected,
+    Ended(String),
+}
+
+pub struct SessionView {
+    pub title: SharedString,
+    pub status: Status,
+    session: Arc<SessionHandle>,
+    focus: FocusHandle,
+    image: Option<Arc<RenderImage>>,
+    /// Replaced images wait here until the next paint can free their texture.
+    stale: Vec<Arc<RenderImage>>,
+    remote_size: Size<u32>,
+    /// Where the remote image was last painted, in window coordinates.
+    painted: Rc<Cell<Bounds<Pixels>>>,
+    modifiers: Modifiers,
+    certificate: Option<(CertificateInfo, flume::Sender<bool>)>,
+}
+
+impl SessionView {
+    pub fn new(title: SharedString, session: SessionHandle, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let session = Arc::new(session);
+        let focus = cx.focus_handle();
+        window.focus(&focus, cx);
+
+        let events = session.events.clone();
+        cx.spawn(async move |this, cx| {
+            while let Ok(event) = events.recv_async().await {
+                if this.update(cx, |this, cx| this.on_event(event, cx)).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        let dirty = session.frame_dirty.clone();
+        cx.spawn(async move |this, cx| {
+            while dirty.recv_async().await.is_ok() {
+                if this.update(cx, |this, cx| this.refresh_image(cx)).is_err() {
+                    break;
+                }
+                // Coalesce bursts of damage into at most ~120 uploads a second.
+                cx.background_executor().timer(Duration::from_millis(8)).await;
+            }
+        })
+        .detach();
+
+        Self {
+            title,
+            status: Status::Connecting,
+            session,
+            focus,
+            image: None,
+            stale: Vec::new(),
+            remote_size: size(0, 0),
+            painted: Rc::new(Cell::new(Bounds::default())),
+            modifiers: Modifiers::default(),
+            certificate: None,
+        }
+    }
+
+    pub fn disconnect(&self) {
+        self.session.disconnect();
+    }
+
+    fn on_event(&mut self, event: SessionEvent, cx: &mut Context<Self>) {
+        match event {
+            SessionEvent::Connecting => self.status = Status::Connecting,
+            SessionEvent::CertificatePrompt { info, reply } => {
+                // Debug builds only: lets automated runs against the local test server skip the prompt.
+                if cfg!(debug_assertions) && std::env::var_os("RDM_TEST_TRUST").is_some() {
+                    let _ = reply.send(true);
+                } else {
+                    self.certificate = Some((info, reply));
+                }
+            }
+            SessionEvent::Connected { width, height } => {
+                self.status = Status::Connected;
+                self.remote_size = size(width, height);
+            }
+            SessionEvent::Disconnected { reason } => self.status = Status::Ended(reason),
+            SessionEvent::Failed { error } => self.status = Status::Ended(error),
+        }
+        cx.notify();
+    }
+
+    fn refresh_image(&mut self, cx: &mut Context<Self>) {
+        let frame = self.session.frame.lock().unwrap();
+        let Some(buffer) = image::RgbaImage::from_raw(frame.width, frame.height, frame.data.clone()) else {
+            return;
+        };
+        self.remote_size = size(frame.width, frame.height);
+        drop(frame);
+        // GPUI's RenderImage holds BGRA bytes, which is what the backend decodes to.
+        let image = Arc::new(RenderImage::new(smallvec::smallvec![image::Frame::new(buffer)]));
+        if let Some(old) = self.image.replace(image) {
+            self.stale.push(old);
+        }
+        cx.notify();
+    }
+
+    fn answer_certificate(&mut self, trust: bool, cx: &mut Context<Self>) {
+        if let Some((_, reply)) = self.certificate.take() {
+            let _ = reply.send(trust);
+        }
+        cx.notify();
+    }
+
+    /// Converts a window position to remote desktop pixels.
+    fn remote_point(&self, position: Point<Pixels>) -> Option<(u16, u16)> {
+        let painted = self.painted.get();
+        if painted.size.width <= px(0.) || self.remote_size.width == 0 {
+            return None;
+        }
+        let fx = f32::from(position.x - painted.origin.x) / f32::from(painted.size.width);
+        let fy = f32::from(position.y - painted.origin.y) / f32::from(painted.size.height);
+        let x = (fx.clamp(0., 1.) * (self.remote_size.width.saturating_sub(1)) as f32).round();
+        let y = (fy.clamp(0., 1.) * (self.remote_size.height.saturating_sub(1)) as f32).round();
+        Some((x as u16, y as u16))
+    }
+
+    fn mouse_move(&mut self, position: Point<Pixels>) {
+        if let Some((x, y)) = self.remote_point(position) {
+            self.session.input(InputEvent::MouseMove { x, y });
+        }
+    }
+
+    fn mouse_button(&mut self, button: MouseButton, position: Point<Pixels>, pressed: bool) {
+        let button = match button {
+            MouseButton::Left => RemoteButton::Left,
+            MouseButton::Right => RemoteButton::Right,
+            MouseButton::Middle => RemoteButton::Middle,
+            _ => return,
+        };
+        self.mouse_move(position);
+        self.session.input(InputEvent::MouseButton { button, pressed });
+    }
+
+    fn key(&mut self, keystroke: &Keystroke, pressed: bool) {
+        if let Some(scancode) = keymap::scancode(&keystroke.key) {
+            self.session.input(InputEvent::Key { scancode, pressed });
+        } else if let Some(ch) = keystroke.key_char.as_deref().and_then(|s| {
+            let mut chars = s.chars();
+            chars.next().filter(|_| chars.next().is_none())
+        }) {
+            self.session.input(InputEvent::Unicode { ch, pressed });
+        }
+    }
+
+    fn modifiers_changed(&mut self, now: Modifiers) {
+        let before = self.modifiers;
+        for (was, is, scancode) in [
+            (before.shift, now.shift, keymap::LEFT_SHIFT),
+            (before.control, now.control, keymap::LEFT_CONTROL),
+            (before.alt, now.alt, keymap::LEFT_ALT),
+            (before.platform, now.platform, keymap::LEFT_META),
+        ] {
+            if was != is {
+                self.session.input(InputEvent::Key { scancode, pressed: is });
+            }
+        }
+        self.modifiers = now;
+    }
+
+    fn render_certificate(&self, info: &CertificateInfo, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        div()
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(theme.background.opacity(0.6))
+            .child(
+                div()
+                    .w(px(460.))
+                    .p_4()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.popover)
+                    .text_color(theme.popover_foreground)
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child("This computer's identity can't be verified"))
+                    .child(div().text_sm().text_color(theme.muted_foreground).child(format!(
+                        "The certificate from {} is not trusted by this computer. Compare the fingerprint with one \
+                         from the server's administrator before you trust it.",
+                        info.host
+                    )))
+                    .child(div().text_xs().text_color(theme.muted_foreground).child("SHA-256 fingerprint"))
+                    .child(div().text_xs().font_family("JetBrains Mono").child(info.fingerprint.clone()))
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .gap_2()
+                            .child(
+                                Button::new("trust")
+                                    .label("Trust and connect")
+                                    .small()
+                                    .on_click(cx.listener(|this, _, _, cx| this.answer_certificate(true, cx))),
+                            )
+                            .child(
+                                Button::new("reject")
+                                    .primary()
+                                    .label("Don't connect")
+                                    .small()
+                                    .on_click(cx.listener(|this, _, _, cx| this.answer_certificate(false, cx))),
+                            ),
+                    ),
+            )
+    }
+}
+
+impl Focusable for SessionView {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+impl Render for SessionView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let image = self.image.clone();
+        let stale = std::mem::take(&mut self.stale);
+        let remote = self.remote_size;
+        let painted = self.painted.clone();
+
+        let message = match &self.status {
+            Status::Connecting => Some("Connecting…".to_owned()),
+            Status::Connected if image.is_none() => Some("Waiting for the first frame…".to_owned()),
+            Status::Connected => None,
+            Status::Ended(reason) => Some(reason.clone()),
+        };
+
+        div()
+            .id("session")
+            .relative()
+            .size_full()
+            .bg(theme.muted)
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                this.key(&event.keystroke, true);
+                cx.stop_propagation();
+            }))
+            .on_key_up(cx.listener(|this, event: &KeyUpEvent, _, cx| {
+                this.key(&event.keystroke, false);
+                cx.stop_propagation();
+            }))
+            .on_modifiers_changed(cx.listener(|this, event: &ModifiersChangedEvent, _, _| {
+                this.modifiers_changed(event.modifiers);
+            }))
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, _| this.mouse_move(event.position)))
+            .on_any_mouse_down(cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                window.focus(&this.focus, cx);
+                this.mouse_button(event.button, event.position, true);
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseUpEvent, _, _| this.mouse_button(event.button, event.position, false)),
+            )
+            .on_mouse_up(
+                MouseButton::Right,
+                cx.listener(|this, event: &MouseUpEvent, _, _| this.mouse_button(event.button, event.position, false)),
+            )
+            .on_mouse_up(
+                MouseButton::Middle,
+                cx.listener(|this, event: &MouseUpEvent, _, _| this.mouse_button(event.button, event.position, false)),
+            )
+            .on_scroll(cx.listener(|this, event: &ScrollEvent, _, _| {
+                let (dx, dy) = match event.delta {
+                    ScrollDelta::Lines(lines) => (lines.x * 120., lines.y * 120.),
+                    ScrollDelta::Pixels(pixels) => (f32::from(pixels.x) * 3., f32::from(pixels.y) * 3.),
+                };
+                if dy != 0. {
+                    this.session.input(InputEvent::Wheel { vertical: true, delta: dy.clamp(-1200., 1200.) as i16 });
+                }
+                if dx != 0. {
+                    this.session.input(InputEvent::Wheel { vertical: false, delta: dx.clamp(-1200., 1200.) as i16 });
+                }
+            }))
+            .child(
+                canvas(
+                    |_, _, _| (),
+                    move |bounds, _, window, _| {
+                        for old in stale {
+                            let _ = window.drop_image(old);
+                        }
+                        let Some(image) = image else { return };
+                        if remote.width == 0 || remote.height == 0 {
+                            return;
+                        }
+                        // Fit inside the view, never enlarging past one remote pixel per point.
+                        let (rw, rh) = (remote.width as f32, remote.height as f32);
+                        let scale = (f32::from(bounds.size.width) / rw).min(f32::from(bounds.size.height) / rh).min(1.);
+                        let fitted = size(px(rw * scale), px(rh * scale));
+                        let origin = point(
+                            bounds.origin.x + (bounds.size.width - fitted.width) / 2.,
+                            bounds.origin.y + (bounds.size.height - fitted.height) / 2.,
+                        );
+                        let target = Bounds { origin, size: fitted };
+                        painted.set(target);
+                        let _ = window.paint_image(target, target, Corners::default(), image, 0, false);
+                    },
+                )
+                .size_full(),
+            )
+            .when_some(message, |el, message| {
+                el.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_color(theme.muted_foreground)
+                        .child(message),
+                )
+            })
+            .when_some(self.certificate.as_ref().map(|(info, _)| info.clone()), |el, info| {
+                el.child(self.render_certificate(&info, cx))
+            })
+    }
+}

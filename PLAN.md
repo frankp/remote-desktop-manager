@@ -1,0 +1,85 @@
+# Remote desktop manager — build plan
+
+A cross-platform (macOS, Windows, Linux) remote desktop manager written in Rust with GPUI. RDP first; the session layer is abstracted so other protocols can follow.
+
+Mockups: https://claude.ai/artifact/52eNkMQuM4RvEhoNW6LgW7
+
+## Stack
+
+| Concern | Choice | Notes |
+| --- | --- | --- |
+| UI | `gpui` | Zed moved GPUI to its own repo with a crates.io release in Dec 2026. Pin an exact version; the API still moves. |
+| Widgets | `gpui-component` (Longbridge) | Tree, tabs, inputs, selects, modals, dock. Confirm its current release targets the same `gpui` version before committing. |
+| RDP | IronRDP (Devolutions) | `ironrdp-connector`, `-session`, `-tokio`, `-tls`, `-cliprdr`, `-rdpdr`, `-rdpsnd`, `-displaycontrol`, `-mstsgu` (RD Gateway). CredSSP/NLA via `sspi`. |
+| Async I/O | `tokio` on a background runtime | GPUI has its own executor; sessions run on tokio and talk to the UI over channels. |
+| Storage | SQLite (`rusqlite`) | Connections, groups, trusted certificate fingerprints, settings. No secrets. |
+| Secrets | `keyring` | Keychain / Credential Manager / Secret Service. |
+| Packaging | `cargo-packager` or per-OS tools | Signed `.dmg`, MSI, AppImage + `.deb`. |
+
+## Architecture
+
+```
+crates/
+  rdm-core      models (Connection, Group with inherited settings), store, .rdp import
+  rdm-secrets   keyring wrapper
+  rdm-session   protocol-neutral trait: commands in (input, resize, clipboard, disconnect),
+                events out (frame damage, cursor, clipboard, state, errors)
+  rdm-rdp       IronRDP implementation of rdm-session
+  rdm-app       GPUI views: sidebar tree, tabs, session view, dialogs, palette
+```
+
+- Each session is a tokio task that owns the socket and IronRDP state machine. It writes decoded pixels into a shared framebuffer and sends damage rectangles to the UI.
+- The session view coalesces damage to one repaint per display frame, and translates GPUI mouse and key events into RDP input.
+- UI code depends only on `rdm-session`, so VNC or SSH can be added as new crates later.
+
+## Status (14 Dec 2026)
+
+- Spike 0.1 passed: `cargo run -p rdm-rdp --example screenshot` connects to the local xrdp test server and saves a PNG.
+- Spike 0.2 partly passed: the GPUI window shows a live 1280x800 session on macOS. Not yet measured at 60 fps, on Windows or on Linux.
+- Spike 0.3 started: key names map to US-layout scancodes (`crates/rdm-app/src/keymap.rs`); other layouts and system shortcuts are open.
+- `gpui-component` 0.13 pins its own GPUI snapshot (`gpui-pre` 0.3.16), so the app depends on `gpui-kit` rather than `gpui` 0.3.0 directly.
+- The `ironrdp` meta crate lags its parts; depend on `ironrdp-connector`, `ironrdp-session`, `ironrdp-tokio` etc. directly.
+
+Test server: `./test/xrdp/run.sh` (localhost:3390, user `rdm`, password `rdm`).
+Run the app: `cargo run -p rdm-app`.
+
+## Phases
+
+Durations assume one developer and are rough.
+
+### 0. Spikes (1–2 weeks) — do these before anything else
+These three decide whether the stack holds up.
+1. **Headless RDP**: connect to a Windows host with IronRDP (NLA), save a frame as PNG.
+2. **Frame blit in GPUI**: paint a changing 1920×1080 RGBA buffer at 60 fps on all three OSes. Measure CPU. GPUI is built for UI, not video, so the open question is how cheaply a full-frame texture can be re-uploaded; fallbacks are tiling the framebuffer or a custom element.
+3. **Keyboard**: map GPUI key events to RDP scancodes, including modifier-only presses and non-US layouts. Check what each OS lets the app capture (Alt+Tab, Win/Cmd key).
+
+### 1. Single-session MVP (3–4 weeks)
+Host/user/password form → connect → render → mouse and keyboard → disconnect. Certificate prompt with trust-on-first-use. Clear error states (auth failed, unreachable, NLA required).
+
+### 2. The manager (3–4 weeks)
+Connection store and groups with inherited settings, sidebar tree, tabbed sessions, edit dialog, OS keychain, quick-connect palette, environment colour tags. Dark and light themes from one set of colour tokens, with a three-way System / Light / Dark control in the title bar. System follows the OS appearance setting and is the default.
+
+### 3. Session quality (3–4 weeks)
+Resize with the window (display control channel), HiDPI scale, remote cursor shapes, clipboard text, full screen, automatic reconnect, Ctrl+Alt+Del and other special keys.
+
+### 4. Resources and gateway (4–6 weeks)
+RD Gateway, clipboard files, folder-as-drive redirection, audio playback, `.rdp` import/export.
+
+### 5. Ship (2–3 weeks)
+CI build matrix, code signing and notarisation, installers, auto-update, crash logs.
+
+### Later
+Multi-monitor, session thumbnails/tiling, microphone and smart cards, VNC and SSH, shared team libraries.
+
+## Risks
+
+| Risk | Mitigation |
+| --- | --- |
+| Frame rendering cost in GPUI | Spike 0.2 first; tile the framebuffer; cap repaint rate. |
+| Codec coverage in IronRDP (RemoteFX is supported; H.264/EGFX status needs checking) | Verify in spike 0.1 against Windows Server 2019/2022 and Windows 11; negotiate a supported codec. |
+| Keyboard fidelity and system shortcuts | Spike 0.3; may need small per-OS native hooks. |
+| GPUI and gpui-component API churn | Pin versions; keep UI thin over `rdm-session`. |
+| Linux variety (X11/Wayland, no Secret Service) | Test both; fall back to prompting when no keyring exists. |
+
+## Test hosts
+Windows 11, Windows Server 2022, and `xrdp` on Linux, plus one RD Gateway. Run the headless connect test in CI against an `xrdp` container.

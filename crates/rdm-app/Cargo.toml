@@ -1,0 +1,20 @@
+[package]
+name = "rdm-app"
+version = "0.1.0"
+edition = "2024"
+
+[[bin]]
+name = "rdm"
+path = "src/main.rs"
+
+[dependencies]
+rdm-session = { path = "../rdm-session" }
+rdm-rdp = { path = "../rdm-rdp" }
+gpui-kit = "0.13"
+tokio = { workspace = true }
+anyhow = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+flume = "0.11"
+image = { version = "0.25", default-features = false }
+smallvec = "1"
