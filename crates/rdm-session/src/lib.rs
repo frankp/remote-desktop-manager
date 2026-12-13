@@ -77,6 +77,8 @@ pub enum InputEvent {
 #[derive(Debug)]
 pub enum SessionCommand {
     Input(InputEvent),
+    /// Releases every key and button held on the remote side, for when the view loses focus.
+    ReleaseInput,
     Disconnect,
 }
 

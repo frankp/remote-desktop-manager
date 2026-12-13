@@ -219,6 +219,10 @@ async fn run(params: ConnectParams, backend: SessionBackend) -> Result<String> {
                     let events = input.apply(std::iter::once(to_operation(event)));
                     stage.process_fastpath_input(&mut image, &events).context("could not send input")?
                 }
+                Ok(SessionCommand::ReleaseInput) => {
+                    let events = input.release_all();
+                    stage.process_fastpath_input(&mut image, &events).context("could not send input")?
+                }
                 Ok(SessionCommand::Disconnect) | Err(_) => {
                     for output in stage.graceful_shutdown().unwrap_or_default() {
                         if let ActiveStageOutput::ResponseFrame(bytes) = output {

@@ -5,7 +5,7 @@ use std::sync::OnceLock;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
-use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, Theme, ThemeMode};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -22,6 +22,84 @@ const STATUS_BAR_HEIGHT: f32 = 26.;
 const CONNECTED: u32 = 0x4cc38a;
 const CONNECTING: u32 = 0xe5b454;
 const IDLE: u32 = 0x8a93a6;
+
+actions!(rdm, [QuickConnect]);
+
+/// App-wide shortcuts: Cmd on macOS, Ctrl elsewhere.
+pub fn bind_keys(cx: &mut App) {
+    let quick_connect = if cfg!(target_os = "macos") { "cmd-k" } else { "ctrl-k" };
+    cx.bind_keys([KeyBinding::new(quick_connect, QuickConnect, None)]);
+}
+
+/// What choosing a row in the quick-connect palette does.
+#[derive(Clone, Debug, PartialEq)]
+enum PaletteAction {
+    Open(String),
+    Direct { host: String, port: u16 },
+    New(String),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct PaletteItem {
+    label: String,
+    detail: String,
+    action: PaletteAction,
+}
+
+/// Splits `host` or `host:port`; `None` when it cannot be an address.
+fn parse_endpoint(text: &str) -> Option<(String, u16)> {
+    let text = text.trim();
+    if text.is_empty() || text.contains(char::is_whitespace) {
+        return None;
+    }
+    match text.rsplit_once(':') {
+        Some((host, port)) if !host.is_empty() && !host.contains(':') => Some((host.to_owned(), port.parse().ok()?)),
+        Some(_) => None,
+        None => Some((text.to_owned(), 3389)),
+    }
+}
+
+/// Saved connections matching the query, then the "connect without saving" and "new" rows.
+fn palette_items(library: &Library, query: &str) -> Vec<PaletteItem> {
+    let query = query.trim();
+    let needle = query.to_lowercase();
+    let mut matches: Vec<&Connection> = library
+        .connections
+        .iter()
+        .filter(|c| needle.is_empty() || c.name.to_lowercase().contains(&needle) || c.host.to_lowercase().contains(&needle))
+        .collect();
+    // Names that start with the query first, then alphabetical.
+    matches.sort_by_key(|c| (!c.name.to_lowercase().starts_with(&needle), c.name.to_lowercase()));
+    let mut items: Vec<PaletteItem> = matches
+        .into_iter()
+        .take(8)
+        .map(|c| PaletteItem {
+            label: c.name.clone(),
+            detail: if c.group.is_empty() { c.endpoint() } else { format!("{} · {}", c.endpoint(), c.group) },
+            action: PaletteAction::Open(c.id.clone()),
+        })
+        .collect();
+    if let Some((host, port)) = parse_endpoint(query) {
+        items.push(PaletteItem {
+            label: format!("Connect to {host}:{port} without saving"),
+            detail: "Asks for credentials".into(),
+            action: PaletteAction::Direct { host, port },
+        });
+    }
+    if !query.is_empty() {
+        items.push(PaletteItem {
+            label: format!("New connection named \"{query}\""),
+            detail: String::new(),
+            action: PaletteAction::New(query.to_owned()),
+        });
+    }
+    items
+}
+
+struct Palette {
+    query: Entity<InputState>,
+    highlighted: usize,
+}
 
 fn runtime() -> &'static tokio::runtime::Runtime {
     static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
@@ -63,6 +141,9 @@ pub struct RdmApp {
     active_tab: Option<usize>,
     editor: Option<Editor>,
     sign_in: Option<SignIn>,
+    palette: Option<Palette>,
+    /// Connections opened from the palette without saving; gone when the app closes.
+    transient: Vec<Connection>,
 }
 
 fn input(window: &mut Window, cx: &mut App, value: &str, placeholder: &'static str, masked: bool) -> Entity<InputState> {
@@ -88,6 +169,8 @@ impl RdmApp {
             active_tab: None,
             editor: None,
             sign_in: None,
+            palette: None,
+            transient: Vec::new(),
         };
         cx.observe_window_appearance(window, |this, window, cx| {
             if this.library.theme == ThemeChoice::System {
@@ -103,6 +186,12 @@ impl RdmApp {
             if let (Ok(name), Ok(password)) = (std::env::var("RDM_TEST_OPEN"), std::env::var("RDM_TEST_PASSWORD")) {
                 if let Some(connection) = this.library.connections.iter().find(|c| c.name == name).cloned() {
                     this.start_session(&connection, password, window, cx);
+                }
+            }
+            if let Ok(query) = std::env::var("RDM_TEST_PALETTE") {
+                this.open_palette(window, cx);
+                if let Some(palette) = &this.palette {
+                    palette.query.update(cx, |state, cx| state.set_value(query, window, cx));
                 }
             }
         }
@@ -130,6 +219,159 @@ impl RdmApp {
         self.apply_theme(window, cx);
         self.save();
         cx.notify();
+    }
+
+    /// A saved connection, or one opened from the palette without saving.
+    fn connection(&self, id: &str) -> Option<&Connection> {
+        self.library.get(id).or_else(|| self.transient.iter().find(|c| c.id == id))
+    }
+
+    fn open_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let query = input(window, cx, "", "Search or connect to a host", false);
+        cx.subscribe_in(&query, window, |this, _, event: &InputEvent, window, cx| match event {
+            InputEvent::Change => {
+                if let Some(palette) = this.palette.as_mut() {
+                    palette.highlighted = 0;
+                }
+                cx.notify();
+            }
+            InputEvent::PressEnter { .. } => this.choose_highlighted(window, cx),
+            _ => {}
+        })
+        .detach();
+        let focus = query.read(cx).focus_handle(cx);
+        window.focus(&focus, cx);
+        self.palette = Some(Palette { query, highlighted: 0 });
+        cx.notify();
+    }
+
+    fn close_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.palette.take().is_some() {
+            if let Some(index) = self.active_tab.filter(|_| self.editor.is_none() && self.sign_in.is_none()) {
+                let focus = self.tabs[index].view.read(cx).focus_handle(cx);
+                window.focus(&focus, cx);
+            }
+            cx.notify();
+        }
+    }
+
+    fn current_palette_items(&self, cx: &App) -> Vec<PaletteItem> {
+        match &self.palette {
+            Some(palette) => palette_items(&self.library, &palette.query.read(cx).value()),
+            None => Vec::new(),
+        }
+    }
+
+    fn move_highlight(&mut self, down: bool, cx: &mut Context<Self>) {
+        let count = self.current_palette_items(cx).len();
+        if let Some(palette) = self.palette.as_mut().filter(|_| count > 0) {
+            palette.highlighted = if down { (palette.highlighted + 1) % count } else { (palette.highlighted + count - 1) % count };
+            cx.notify();
+        }
+    }
+
+    fn choose_highlighted(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let items = self.current_palette_items(cx);
+        let index = self.palette.as_ref().map_or(0, |p| p.highlighted);
+        if let Some(item) = items.get(index) {
+            self.run_palette_action(item.action.clone(), window, cx);
+        }
+    }
+
+    fn run_palette_action(&mut self, action: PaletteAction, window: &mut Window, cx: &mut Context<Self>) {
+        self.palette = None;
+        match action {
+            PaletteAction::Open(id) => self.open(&id, window, cx),
+            PaletteAction::Direct { host, port } => {
+                let mut connection = Connection::new(host.clone(), host);
+                connection.port = port;
+                let id = connection.id.clone();
+                self.transient.push(connection);
+                self.open(&id, window, cx);
+            }
+            PaletteAction::New(name) => {
+                self.edit(None, window, cx);
+                if let Some(editor) = &self.editor {
+                    editor.name.update(cx, |state, cx| state.set_value(name, window, cx));
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn render_palette(&self, palette: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let items = self.current_palette_items(cx);
+        let mut list = div().flex().flex_col().p_1();
+        if items.is_empty() {
+            list = list.child(
+                div().p_3().text_sm().text_color(theme.muted_foreground).child("Type a name, or a host to connect to."),
+            );
+        }
+        for (index, item) in items.into_iter().enumerate() {
+            let highlighted = index == palette.highlighted;
+            let action = item.action.clone();
+            list = list.child(
+                div()
+                    .id(("palette-item", index))
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .h(px(36.))
+                    .px_3()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .text_sm()
+                    .when(highlighted, |el| el.bg(theme.list_active))
+                    .when(!highlighted, |el| el.hover(|style| style.bg(theme.list_hover)))
+                    .child(div().flex_none().child(item.label))
+                    .child(div().flex_1().truncate().text_xs().text_color(theme.muted_foreground).child(item.detail))
+                    .on_click(cx.listener(move |this, _, window, cx| this.run_palette_action(action.clone(), window, cx))),
+            );
+        }
+        div()
+            .id("palette-backdrop")
+            .absolute()
+            .inset_0()
+            .flex()
+            .justify_center()
+            .items_start()
+            .pt(px(90.))
+            .bg(theme.background.opacity(0.5))
+            .on_click(cx.listener(|this, _, window, cx| this.close_palette(window, cx)))
+            .child(
+                div()
+                    .id("palette")
+                    .w(px(620.))
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.popover)
+                    .text_color(theme.popover_foreground)
+                    .shadow_lg()
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                        match event.keystroke.key.as_str() {
+                            "down" => this.move_highlight(true, cx),
+                            "up" => this.move_highlight(false, cx),
+                            "escape" => this.close_palette(window, cx),
+                            _ => return,
+                        }
+                        cx.stop_propagation();
+                    }))
+                    .child(div().p_2().border_b_1().border_color(theme.border).child(Input::new(&palette.query)))
+                    .child(list)
+                    .child(
+                        div()
+                            .px_3()
+                            .py_2()
+                            .border_t_1()
+                            .border_color(theme.border)
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child("↑ ↓ to move · Enter to connect · Esc to close"),
+                    ),
+            )
     }
 
     fn tab_for(&self, connection_id: &str) -> Option<usize> {
@@ -164,7 +406,7 @@ impl RdmApp {
             self.activate_tab(index, window, cx);
             return;
         }
-        let Some(connection) = self.library.get(connection_id).cloned() else { return };
+        let Some(connection) = self.connection(connection_id).cloned() else { return };
         let saved = match secrets::password(&connection.id) {
             Ok(saved) => saved,
             Err(error) => {
@@ -194,7 +436,7 @@ impl RdmApp {
         while let Some(index) = self.tab_for(connection_id) {
             self.close_tab(index, window, cx);
         }
-        let Some(connection) = self.library.get(connection_id).cloned() else { return };
+        let Some(connection) = self.connection(connection_id).cloned() else { return };
         self.selected = Some(connection.id.clone());
         self.active_tab = None;
         self.editor = None;
@@ -234,7 +476,7 @@ impl RdmApp {
 
     fn submit_sign_in(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(sign_in) = self.sign_in.take() else { return };
-        let Some(mut connection) = self.library.get(&sign_in.connection_id).cloned() else { return };
+        let Some(mut connection) = self.connection(&sign_in.connection_id).cloned() else { return };
         let account = sign_in.account.read(cx).value().to_string();
         let password = sign_in.password.read(cx).value().to_string();
         connection.set_account(&account);
@@ -243,6 +485,7 @@ impl RdmApp {
                 self.notice = Some(format!("The password could not be saved: {error:#}"));
             }
             self.library.upsert(connection.clone());
+            self.transient.retain(|c| c.id != connection.id);
             self.save();
         }
         self.start_session(&connection, password, window, cx);
@@ -414,6 +657,13 @@ impl RdmApp {
             .border_color(theme.border)
             .bg(theme.title_bar)
             .child(div().font_weight(FontWeight::SEMIBOLD).child("Remote Desktop Manager"))
+            .child(div().flex_1())
+            .child(
+                Button::new("quick-connect")
+                    .small()
+                    .label(if cfg!(target_os = "macos") { "Search or connect   ⌘K" } else { "Search or connect   Ctrl K" })
+                    .on_click(cx.listener(|this, _, window, cx| this.open_palette(window, cx))),
+            )
             .child(div().flex_1())
             .child(
                 div()
@@ -625,7 +875,7 @@ impl RdmApp {
 
     fn render_sign_in(&self, sign_in: &SignIn, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let connection = self.library.get(&sign_in.connection_id);
+        let connection = self.connection(&sign_in.connection_id);
         let name = connection.map(|c| c.name.clone()).unwrap_or_default();
         let endpoint = connection.map(|c| c.endpoint()).unwrap_or_default();
         div().size_full().flex().justify_center().pt_8().child(
@@ -722,7 +972,7 @@ impl RdmApp {
         let text = match self.active_tab.map(|i| &self.tabs[i]) {
             Some(tab) => {
                 let view = tab.view.read(cx);
-                let endpoint = self.library.get(&tab.connection_id).map(|c| c.endpoint()).unwrap_or_default();
+                let endpoint = self.connection(&tab.connection_id).map(|c| c.endpoint()).unwrap_or_default();
                 let size = view.remote_size();
                 match &view.status {
                     Status::Connecting => format!("Connecting to {endpoint}"),
@@ -778,11 +1028,16 @@ impl Render for RdmApp {
             }
         });
         div()
+            .id("root")
+            .relative()
             .size_full()
             .flex()
             .flex_col()
             .bg(background)
             .text_color(foreground)
+            .on_action(cx.listener(|this, _: &QuickConnect, window, cx| {
+                if this.palette.is_some() { this.close_palette(window, cx) } else { this.open_palette(window, cx) }
+            }))
             .child(self.render_header(cx))
             .when_some(self.notice.clone(), |el, notice| {
                 el.child(div().flex_none().px_3().py_2().text_sm().text_color(danger).child(notice))
@@ -800,5 +1055,50 @@ impl Render for RdmApp {
                         .child(self.render_status_bar(cx)),
                 ),
             )
+            .when_some(self.palette.as_ref(), |el, palette| el.child(self.render_palette(palette, cx)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    // Not `super::*`: that would also import GPUI's own `test` attribute macro.
+    use super::{PaletteAction, palette_items, parse_endpoint};
+    use rdm_core::{Connection, Library};
+
+    fn library() -> Library {
+        let mut library = Library::default();
+        for (name, host, group) in [("sql-primary", "sql.corp.example", "Production"), ("stg-sql", "10.1.1.5", "Staging"), ("web-01", "web.corp.example", "")] {
+            let mut c = Connection::new(name, host);
+            c.group = group.into();
+            library.upsert(c);
+        }
+        library
+    }
+
+    #[test]
+    fn endpoints_parse_with_and_without_a_port() {
+        assert_eq!(parse_endpoint("host"), Some(("host".into(), 3389)));
+        assert_eq!(parse_endpoint(" 10.0.0.1:3390 "), Some(("10.0.0.1".into(), 3390)));
+        assert_eq!(parse_endpoint("host:notaport"), None);
+        assert_eq!(parse_endpoint("two words"), None);
+        assert_eq!(parse_endpoint(""), None);
+    }
+
+    #[test]
+    fn empty_query_lists_saved_connections_only() {
+        let items = palette_items(&library(), "");
+        assert_eq!(items.len(), 3);
+        assert!(items.iter().all(|i| matches!(i.action, PaletteAction::Open(_))));
+    }
+
+    #[test]
+    fn query_matches_name_or_host_with_prefix_matches_first() {
+        let items = palette_items(&library(), "SQL");
+        let labels: Vec<_> = items.iter().map(|i| i.label.as_str()).collect();
+        assert_eq!(&labels[..2], ["sql-primary", "stg-sql"]);
+        assert_eq!(items[2].action, PaletteAction::Direct { host: "SQL".into(), port: 3389 });
+        assert_eq!(items[3].action, PaletteAction::New("SQL".into()));
+        // Matching by host, not name.
+        assert_eq!(palette_items(&library(), "10.1.1")[0].label, "stg-sql");
     }
 }

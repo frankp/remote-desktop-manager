@@ -9,7 +9,9 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{ActiveTheme as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use rdm_session::{CertificateInfo, InputEvent, MouseButton as RemoteButton, SessionEvent, SessionHandle};
+use rdm_session::{
+    CertificateInfo, InputEvent, MouseButton as RemoteButton, SessionCommand, SessionEvent, SessionHandle,
+};
 
 use crate::keymap;
 
@@ -38,6 +40,9 @@ pub struct SessionView {
     /// Where the remote image was last painted, in window coordinates.
     painted: Rc<Cell<Bounds<Pixels>>>,
     modifiers: Modifiers,
+    /// The platform key (Cmd / Win) is only sent once another key is pressed with it,
+    /// so local shortcuts such as Cmd+K never reach the remote computer.
+    platform_sent: bool,
     certificate: Option<(CertificateInfo, flume::Sender<bool>)>,
     /// Fingerprint the user trusted for this endpoint on an earlier visit.
     trusted_fingerprint: Option<String>,
@@ -54,6 +59,9 @@ impl SessionView {
         let session = Arc::new(session);
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
+
+        // Losing focus means key-up events go elsewhere, so let go of everything now.
+        cx.on_blur(&focus, window, |this, _, _| this.release_input()).detach();
 
         let events = session.events.clone();
         cx.spawn(async move |this, cx| {
@@ -87,6 +95,7 @@ impl SessionView {
             remote_size: size(0, 0),
             painted: Rc::new(Cell::new(Bounds::default())),
             modifiers: Modifiers::default(),
+            platform_sent: false,
             certificate: None,
             trusted_fingerprint,
         }
@@ -179,7 +188,17 @@ impl SessionView {
         self.session.input(InputEvent::MouseButton { button, pressed });
     }
 
+    fn release_input(&mut self) {
+        self.session.send(SessionCommand::ReleaseInput);
+        self.modifiers = Modifiers::default();
+        self.platform_sent = false;
+    }
+
     fn key(&mut self, keystroke: &Keystroke, pressed: bool) {
+        if pressed && self.modifiers.platform && !self.platform_sent {
+            self.session.input(InputEvent::Key { scancode: keymap::LEFT_META, pressed: true });
+            self.platform_sent = true;
+        }
         if let Some(scancode) = keymap::scancode(&keystroke.key) {
             self.session.input(InputEvent::Key { scancode, pressed });
         } else if let Some(ch) = keystroke.key_char.as_deref().and_then(|s| {
@@ -196,11 +215,18 @@ impl SessionView {
             (before.shift, now.shift, keymap::LEFT_SHIFT),
             (before.control, now.control, keymap::LEFT_CONTROL),
             (before.alt, now.alt, keymap::LEFT_ALT),
-            (before.platform, now.platform, keymap::LEFT_META),
         ] {
             if was != is {
                 self.session.input(InputEvent::Key { scancode, pressed: is });
             }
+        }
+        if before.platform && !now.platform {
+            // Released on its own: send it as a tap (opens the Start menu, as on a PC keyboard).
+            if !self.platform_sent {
+                self.session.input(InputEvent::Key { scancode: keymap::LEFT_META, pressed: true });
+            }
+            self.session.input(InputEvent::Key { scancode: keymap::LEFT_META, pressed: false });
+            self.platform_sent = false;
         }
         self.modifiers = now;
     }
