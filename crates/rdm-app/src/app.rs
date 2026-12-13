@@ -377,6 +377,7 @@ impl RdmApp {
                 ("edit", Some(id)) => self.edit(Some(&id), window, cx),
                 ("signin", Some(id)) => self.ask_sign_in(&id, window, cx),
                 ("delete", Some(id)) => self.ask_delete(&id, window, cx),
+                ("duplicate", Some(id)) => self.duplicate(&id, window, cx),
                 _ => {}
             }
         }
@@ -768,6 +769,23 @@ impl RdmApp {
         }
     }
 
+    /// Copies a connection, with its saved password, and selects the copy.
+    fn duplicate(&mut self, connection_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(copy) = self.library.duplicate(connection_id) else { return };
+        match secrets::password(connection_id) {
+            Ok(Some(password)) => {
+                if let Err(error) = secrets::set_password(&copy.id, &password) {
+                    self.notice = Some(format!("The copy was made, but its password could not be saved: {error:#}"));
+                }
+            }
+            Ok(None) => {}
+            Err(error) => self.notice = Some(format!("The copy was made, but the saved password could not be read: {error:#}")),
+        }
+        self.save();
+        self.selected = Some(copy.id);
+        self.show_library(window, cx);
+    }
+
     fn ask_delete(&mut self, connection_id: &str, window: &mut Window, cx: &mut Context<Self>) {
         if self.library.get(connection_id).is_none() {
             return;
@@ -835,6 +853,7 @@ impl RdmApp {
             };
             menu.separator()
                 .item(item("Edit", |this, id, window, cx| this.edit(Some(id), window, cx)))
+                .item(item("Duplicate", |this, id, window, cx| this.duplicate(id, window, cx)))
                 .item(item("Delete", |this, id, window, cx| this.ask_delete(id, window, cx)).danger())
         }
     }

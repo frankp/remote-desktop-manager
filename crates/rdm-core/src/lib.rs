@@ -175,6 +175,22 @@ impl Library {
 
     /// Group names in alphabetical order, each with its connections sorted by
     /// name. Ungrouped connections come last under an empty name.
+    /// Adds a copy of a connection with the same settings, named "<name> - copy"
+    /// (then "- copy 2", and so on, if that name is taken). Returns the copy.
+    pub fn duplicate(&mut self, id: &str) -> Option<Connection> {
+        let original = self.get(id)?.clone();
+        let taken = |name: &str| self.connections.iter().any(|c| c.name == name);
+        let mut name = format!("{} - copy", original.name);
+        let mut number = 2;
+        while taken(&name) {
+            name = format!("{} - copy {number}", original.name);
+            number += 1;
+        }
+        let copy = Connection { id: Connection::new("", "").id, name, last_connected: None, ..original };
+        self.upsert(copy.clone());
+        Some(copy)
+    }
+
     pub fn grouped(&self) -> Vec<(String, Vec<&Connection>)> {
         let mut groups: BTreeMap<(bool, String), Vec<&Connection>> = BTreeMap::new();
         for connection in &self.connections {
@@ -242,6 +258,22 @@ mod tests {
         assert_eq!(describe_last_connected(at(14, 1), &now), "Today");
         assert_eq!(describe_last_connected(at(13, 23), &now), "Yesterday");
         assert_eq!(describe_last_connected(at(3, 12), &now), "3 Dec 2026");
+    }
+
+    #[test]
+    fn duplicate_copies_settings_under_a_new_id_and_a_free_name() {
+        let mut library = sample();
+        let original = library.connections.iter().find(|c| c.name == "sql-primary").unwrap().clone();
+        let first = library.duplicate(&original.id).unwrap();
+        let second = library.duplicate(&original.id).unwrap();
+        assert_eq!(first.name, "sql-primary - copy");
+        assert_eq!(second.name, "sql-primary - copy 2");
+        assert_ne!(first.id, original.id);
+        assert_ne!(first.id, second.id);
+        assert_eq!((&first.host, first.port, &first.group, &first.username), (&original.host, original.port, &original.group, &original.username));
+        assert_eq!(first.last_connected, None);
+        assert!(library.get(&first.id).is_some());
+        assert!(library.duplicate("no-such-id").is_none());
     }
 
     #[test]
