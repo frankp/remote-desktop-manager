@@ -43,6 +43,7 @@ fn main() -> anyhow::Result<()> {
                 SessionEvent::Failed { error } => anyhow::bail!("failed: {error}"),
                 SessionEvent::Disconnected { reason } => anyhow::bail!("disconnected: {reason}"),
                 SessionEvent::Connecting => println!("connecting"),
+                SessionEvent::RemoteClipboard { .. } => {}
             }
         }
         while session.frame_dirty.try_recv().is_ok() {
