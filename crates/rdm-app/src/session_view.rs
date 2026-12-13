@@ -43,6 +43,12 @@ pub struct SessionView {
     /// The platform key (Cmd / Win) is only sent once another key is pressed with it,
     /// so local shortcuts such as Cmd+K never reach the remote computer.
     platform_sent: bool,
+    /// Size of the view in device pixels, as last painted.
+    view_pixels: Rc<Cell<(u32, u32, f32)>>,
+    /// The view size seen on the previous resize tick, to wait until the window settles.
+    settling: (u32, u32),
+    /// The last size asked of the server, so a refused resize is not repeated forever.
+    requested: (u32, u32),
     certificate: Option<(CertificateInfo, flume::Sender<bool>)>,
     /// Fingerprint the user trusted for this endpoint on an earlier visit.
     trusted_fingerprint: Option<String>,
@@ -85,6 +91,17 @@ impl SessionView {
         })
         .detach();
 
+        // Follow the window: once its size has been stable for a moment, ask for a matching desktop.
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(300)).await;
+                if this.update(cx, |this, _| this.follow_view_size()).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+
         Self {
             title,
             status: Status::Connecting,
@@ -96,6 +113,9 @@ impl SessionView {
             painted: Rc::new(Cell::new(Bounds::default())),
             modifiers: Modifiers::default(),
             platform_sent: false,
+            view_pixels: Rc::new(Cell::new((0, 0, 1.))),
+            settling: (0, 0),
+            requested: (0, 0),
             certificate: None,
             trusted_fingerprint,
         }
@@ -186,6 +206,28 @@ impl SessionView {
         };
         self.mouse_move(position);
         self.session.input(InputEvent::MouseButton { button, pressed });
+    }
+
+    fn follow_view_size(&mut self) {
+        if !matches!(self.status, Status::Connected) {
+            return;
+        }
+        let (width, height, scale) = self.view_pixels.get();
+        // RDP wants an even width; keep within what servers accept.
+        let wanted = (width.clamp(640, 8192) & !1, height.clamp(480, 8192) & !1);
+        if width == 0 || wanted != self.settling {
+            self.settling = wanted;
+            return;
+        }
+        let current = (self.remote_size.width, self.remote_size.height);
+        if wanted != current && wanted != self.requested {
+            self.requested = wanted;
+            self.session.send(SessionCommand::Resize {
+                width: wanted.0 as u16,
+                height: wanted.1 as u16,
+                scale_percent: (scale * 100.).round() as u32,
+            });
+        }
     }
 
     fn release_input(&mut self) {
@@ -300,6 +342,7 @@ impl Render for SessionView {
         let stale = std::mem::take(&mut self.stale);
         let remote = self.remote_size;
         let painted = self.painted.clone();
+        let view_pixels = self.view_pixels.clone();
 
         let message = match &self.status {
             Status::Connecting => Some("Connecting…".to_owned()),
@@ -361,6 +404,12 @@ impl Render for SessionView {
                         for old in stale {
                             let _ = window.drop_image(old);
                         }
+                        let device_scale = window.scale_factor();
+                        view_pixels.set((
+                            (f32::from(bounds.size.width) * device_scale) as u32,
+                            (f32::from(bounds.size.height) * device_scale) as u32,
+                            device_scale,
+                        ));
                         let Some(image) = image else { return };
                         if remote.width == 0 || remote.height == 0 {
                             return;

@@ -79,6 +79,8 @@ pub enum SessionCommand {
     Input(InputEvent),
     /// Releases every key and button held on the remote side, for when the view loses focus.
     ReleaseInput,
+    /// Asks the server to change the desktop size (remote pixels). Servers may ignore it.
+    Resize { width: u16, height: u16, scale_percent: u32 },
     Disconnect,
 }
 

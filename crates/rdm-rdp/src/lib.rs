@@ -3,7 +3,11 @@
 use std::sync::Arc;
 
 use anyhow::{Context as _, Result, bail};
+use ironrdp_connector::connection_activation::ConnectionActivationState;
 use ironrdp_connector::{ClientConnector, Config, ConnectionOutcome, Credentials, DesktopSize, ServerName};
+use ironrdp_core::WriteBuf;
+use ironrdp_displaycontrol::client::DisplayControlClient;
+use ironrdp_dvc::DrdynvcClient;
 use ironrdp_graphics::image_processing::PixelFormat;
 use ironrdp_input::{Database, MouseButton as RdpButton, MousePosition, Operation, Scancode, WheelRotations};
 use ironrdp_pdu::gcc::{ConnectionType, KeyboardType};
@@ -141,7 +145,9 @@ async fn run(params: ConnectParams, backend: SessionBackend) -> Result<String> {
     let client_addr = tcp.local_addr()?;
 
     let mut framed = TokioFramed::new(tcp);
-    let mut connector = ClientConnector::new(build_config(&params), client_addr);
+    // The display control channel lets the desktop follow the window size.
+    let dynamic_channels = DrdynvcClient::new().with_dynamic_channel(DisplayControlClient::new(|_| Ok(Vec::new())));
+    let mut connector = ClientConnector::new(build_config(&params), client_addr).with_static_channel(dynamic_channels);
     let should_upgrade = ironrdp_tokio::connect_begin(&mut framed, &mut connector)
         .await
         .context("RDP negotiation failed")?;
@@ -184,8 +190,10 @@ async fn run(params: ConnectParams, backend: SessionBackend) -> Result<String> {
         ConnectionOutcome::Redirected(_) => bail!("the server redirected the connection, which is not supported yet"),
     };
 
-    let width = result.desktop_size.width;
-    let height = result.desktop_size.height;
+    let mut width = result.desktop_size.width;
+    let mut height = result.desktop_size.height;
+    let activation_factory = result.activation_factory;
+    let (io_channel_id, user_channel_id) = (result.io_channel_id, result.user_channel_id);
     {
         let mut shared = frame.lock().unwrap();
         *shared = rdm_session::FrameBuffer::new(u32::from(width), u32::from(height));
@@ -205,12 +213,11 @@ async fn run(params: ConnectParams, backend: SessionBackend) -> Result<String> {
     }
     .build();
 
-    let (mut reader, mut writer) = ironrdp_tokio::split_tokio_framed(framed);
     let mut input = Database::new();
 
     loop {
         let outputs = tokio::select! {
-            pdu = reader.read_pdu() => {
+            pdu = framed.read_pdu() => {
                 let (action, payload) = pdu.context("connection lost")?;
                 stage.process(&mut image, action, &payload, None).context("protocol error")?
             }
@@ -219,6 +226,13 @@ async fn run(params: ConnectParams, backend: SessionBackend) -> Result<String> {
                     let events = input.apply(std::iter::once(to_operation(event)));
                     stage.process_fastpath_input(&mut image, &events).context("could not send input")?
                 }
+                Ok(SessionCommand::Resize { width, height, scale_percent }) => {
+                    // `None` means the server has no display control channel; then the size stays.
+                    match stage.encode_resize(u32::from(width), u32::from(height), Some(scale_percent.clamp(100, 500)), None) {
+                        Some(frame) => vec![ActiveStageOutput::ResponseFrame(frame.context("could not request a resize")?)],
+                        None => Vec::new(),
+                    }
+                }
                 Ok(SessionCommand::ReleaseInput) => {
                     let events = input.release_all();
                     stage.process_fastpath_input(&mut image, &events).context("could not send input")?
@@ -226,7 +240,7 @@ async fn run(params: ConnectParams, backend: SessionBackend) -> Result<String> {
                 Ok(SessionCommand::Disconnect) | Err(_) => {
                     for output in stage.graceful_shutdown().unwrap_or_default() {
                         if let ActiveStageOutput::ResponseFrame(bytes) = output {
-                            let _ = writer.write_all(&bytes).await;
+                            let _ = framed.write_all(&bytes).await;
                         }
                     }
                     return Ok("Disconnected".to_owned());
@@ -237,14 +251,42 @@ async fn run(params: ConnectParams, backend: SessionBackend) -> Result<String> {
         let mut dirty = false;
         for output in outputs {
             match output {
-                ActiveStageOutput::ResponseFrame(bytes) => writer.write_all(&bytes).await.context("connection lost")?,
+                ActiveStageOutput::ResponseFrame(bytes) => framed.write_all(&bytes).await.context("connection lost")?,
                 ActiveStageOutput::GraphicsUpdate(rect) => {
                     copy_rect(&image, &rect, &frame);
                     dirty = true;
                 }
                 ActiveStageOutput::Terminate(reason) => return Ok(reason.description()),
                 ActiveStageOutput::DeactivateAll => {
-                    bail!("the server restarted the session layout, which is not supported yet")
+                    // The server is changing the desktop (usually a resize we asked for):
+                    // run the capability exchange again, then continue with the new size.
+                    let mut sequence = activation_factory.create();
+                    let mut buffer = WriteBuf::new();
+                    let (new_size, share_id, chunk_size, server_pointer, software_pointer) = loop {
+                        ironrdp_tokio::single_sequence_step(&mut framed, &mut sequence, &mut buffer)
+                            .await
+                            .context("the session could not be re-activated")?;
+                        if let ConnectionActivationState::Finalized {
+                            desktop_size,
+                            share_id,
+                            static_channel_chunk_size,
+                            enable_server_pointer,
+                            pointer_software_rendering,
+                            ..
+                        } = sequence.connection_activation_state()
+                        {
+                            break (desktop_size, share_id, static_channel_chunk_size, enable_server_pointer, pointer_software_rendering);
+                        }
+                    };
+                    stage.reactivate(io_channel_id, user_channel_id, share_id, server_pointer, software_pointer, chunk_size);
+                    width = new_size.width;
+                    height = new_size.height;
+                    image = DecodedImage::new(PixelFormat::BgrA32, width, height);
+                    *frame.lock().unwrap() = rdm_session::FrameBuffer::new(u32::from(width), u32::from(height));
+                    let _ = events.send(SessionEvent::Connected { width: u32::from(width), height: u32::from(height) });
+                    dirty = true;
+                    // Outputs after this one belonged to the old activation.
+                    break;
                 }
                 _ => {}
             }

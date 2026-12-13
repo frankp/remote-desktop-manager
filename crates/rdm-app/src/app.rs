@@ -501,6 +501,12 @@ impl RdmApp {
             (f32::from(viewport.height) - HEADER_HEIGHT - TAB_BAR_HEIGHT - STATUS_BAR_HEIGHT).clamp(600., 2160.);
         let width = (logical_width * scale).min(8192.) as u16 & !1;
         let height = (logical_height * scale).min(8192.) as u16 & !1;
+        // Debug builds only: start at the wrong size so the resize path can be exercised unattended.
+        let (width, height) = if cfg!(debug_assertions) && std::env::var_os("RDM_TEST_RESIZE").is_some() {
+            (1280, 800)
+        } else {
+            (width, height)
+        };
         let params = ConnectParams {
             host: connection.host.clone(),
             port: connection.port,

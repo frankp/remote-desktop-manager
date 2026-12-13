@@ -43,6 +43,8 @@ crates/
 - Phase 2 started: saved connections (JSON file, not SQLite: small, readable and easy to back up), groups in a sidebar, session tabs, new/edit form, sign-in prompt, OS keychain, and remembered certificate fingerprints. Still to do from phase 2: quick-connect palette, environment colour tags, group-level inherited settings.
 - Sign-in with NLA works against a real Windows server (user's own test, 14 Dec 2026). NTLM only; Kerberos-only and Entra ID accounts are not supported yet.
 - The desktop is requested in device pixels with the display's scale factor, so it is sharp on HiDPI screens.
+- Quick-connect palette (Cmd/Ctrl+K) done.
+- Resize-with-window is written but unproven: the xrdp test server opens the display control channel and then ignores resize requests, so the re-activation path has never run. Needs a Windows host.
 
 Test server: `./test/xrdp/run.sh` (localhost:3390, user `rdm`, password `rdm`).
 Run the app: `cargo run -p rdm-app`.
