@@ -22,12 +22,13 @@ const TAB_BAR_HEIGHT: f32 = 34.;
 const TOOLBAR_HEIGHT: f32 = 38.;
 const STATUS_BAR_HEIGHT: f32 = 26.;
 
-actions!(rdm, [QuickConnect]);
+actions!(rdm, [QuickConnect, ToggleFullScreen]);
 
 /// App-wide shortcuts: Cmd on macOS, Ctrl elsewhere.
 pub fn bind_keys(cx: &mut App) {
-    let quick_connect = if cfg!(target_os = "macos") { "cmd-k" } else { "ctrl-k" };
-    cx.bind_keys([KeyBinding::new(quick_connect, QuickConnect, None)]);
+    let (quick_connect, full_screen) =
+        if cfg!(target_os = "macos") { ("cmd-k", "cmd-ctrl-f") } else { ("ctrl-k", "ctrl-alt-enter") };
+    cx.bind_keys([KeyBinding::new(quick_connect, QuickConnect, None), KeyBinding::new(full_screen, ToggleFullScreen, None)]);
 }
 
 /// What choosing a row in the quick-connect palette does.
@@ -216,6 +217,12 @@ pub struct RdmApp {
     focus: FocusHandle,
     /// Connections opened from the palette without saving; gone when the app closes.
     transient: Vec<Connection>,
+    /// Mirrors the window's full-screen state. With a session in front, only the session shows.
+    full_screen: bool,
+    /// The bar at the top edge in full screen, shown while the mouse is on it.
+    show_bar: bool,
+    /// Debug builds only: keeps the full-screen layout without the window being full screen.
+    test_full_screen: bool,
 }
 
 fn input(window: &mut Window, cx: &mut App, value: &str, placeholder: &'static str, masked: bool) -> Entity<InputState> {
@@ -333,7 +340,21 @@ impl RdmApp {
             palette: None,
             focus: cx.focus_handle(),
             transient: Vec::new(),
+            full_screen: false,
+            show_bar: false,
+            test_full_screen: false,
         };
+        // Follows the window however it enters or leaves full screen, including the
+        // system's own button and shortcut.
+        cx.observe_window_bounds(window, |this, window, cx| {
+            let full_screen = window.is_fullscreen();
+            if full_screen != this.full_screen && !this.test_full_screen {
+                this.full_screen = full_screen;
+                this.show_bar = false;
+                cx.notify();
+            }
+        })
+        .detach();
         cx.observe_window_appearance(window, |this, window, cx| {
             if this.library.theme == ThemeChoice::System {
                 theme::apply(ThemeChoice::System, window, cx);
@@ -367,6 +388,22 @@ impl RdmApp {
             let id = by_name(self, argument).map(|c| c.id);
             match (verb, id) {
                 ("new", _) => self.edit(None, window, cx),
+                // Lays the window out as in full screen without taking over the display.
+                // Applied after start-up, when the window's own bounds events have settled.
+                ("fullscreen" | "bar", _) => {
+                    let bar = verb == "bar";
+                    cx.spawn(async move |this, cx| {
+                        cx.background_executor().timer(std::time::Duration::from_secs(2)).await;
+                        this.update(cx, |this, cx| {
+                            this.full_screen = true;
+                            this.test_full_screen = true;
+                            this.show_bar |= bar;
+                            cx.notify();
+                        })
+                        .ok();
+                    })
+                    .detach();
+                }
                 ("library", _) => self.show_library(window, cx),
                 ("filter", _) => self.filter.update(cx, |state, cx| state.set_value(argument.to_owned(), window, cx)),
                 ("collapse", _) => self.toggle_group(argument, cx),
@@ -658,6 +695,15 @@ impl RdmApp {
         self.activate_tab(self.tabs.len() - 1, window, cx);
     }
 
+    fn toggle_full_screen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        window.toggle_fullscreen();
+        self.show_bar = false;
+        if !self.has_dialog() {
+            self.restore_focus(window, cx);
+        }
+        cx.notify();
+    }
+
     fn close_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         if index >= self.tabs.len() {
             return;
@@ -672,6 +718,10 @@ impl RdmApp {
         };
         if !self.has_dialog() {
             self.restore_focus(window, cx);
+        }
+        // Full screen was for that session; with none left, give the window back.
+        if self.tabs.is_empty() && window.is_fullscreen() {
+            window.toggle_fullscreen();
         }
         cx.notify();
     }
@@ -1152,6 +1202,11 @@ impl RdmApp {
                         this.restore_focus(window, cx);
                     },
                 )))
+                .child(
+                    button("full-screen", "Full screen", Kind::Plain, &c)
+                        .h(px(26.))
+                        .on_click(cx.listener(|this, _, window, cx| this.toggle_full_screen(window, cx))),
+                )
                 .child(
                     button("disconnect", "Disconnect", Kind::Danger, &c)
                         .h(px(26.))
@@ -1671,6 +1726,87 @@ impl RdmApp {
         )
     }
 
+    /// Full screen with a session in front: the session alone, with a bar at the top edge
+    /// that appears under the mouse (and stays while the session is not connected).
+    fn render_full_screen(&self, index: usize, cx: &mut Context<Self>) -> impl IntoElement {
+        let c = theme::colors(cx);
+        let view = self.tabs[index].view.read(cx);
+        let connected = matches!(view.status, Status::Connected);
+        let title = view.title.clone();
+        let hint = if cfg!(target_os = "macos") { "⌃⌘F" } else { "Ctrl+Alt+Enter" };
+        div()
+            .relative()
+            .size_full()
+            .child(self.tabs[index].view.clone())
+            .child(
+                div()
+                    .id("full-screen-edge")
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .right_0()
+                    .h(px(4.))
+                    .occlude()
+                    .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                        if *hovered {
+                            this.show_bar = true;
+                            cx.notify();
+                        }
+                    })),
+            )
+            .when(self.show_bar || !connected, |el| {
+                el.child(
+                    div().absolute().top_0().left_0().right_0().flex().justify_center().child(
+                        div()
+                            .id("full-screen-bar")
+                            .occlude()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .h(px(TOOLBAR_HEIGHT))
+                            .pl(px(12.))
+                            .pr(px(6.))
+                            .bg(c.panel)
+                            .text_color(c.text)
+                            .border_1()
+                            .border_t_0()
+                            .border_color(c.line2)
+                            .rounded_b(px(8.))
+                            .shadow_lg()
+                            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                                if !*hovered {
+                                    this.show_bar = false;
+                                    cx.notify();
+                                }
+                            }))
+                            .child(dot(if connected { c.okdot } else { c.idle }))
+                            .child(div().font_weight(FontWeight::MEDIUM).child(title))
+                            .child(div().text_size(px(11.)).text_color(c.faint).child(hint))
+                            .when(connected, |el| {
+                                el.child(button("bar-ctrl-alt-del", "Ctrl+Alt+Del", Kind::Plain, &c).h(px(26.)).on_click(
+                                    cx.listener(move |this, _, window, cx| {
+                                        if let Some(tab) = this.tabs.get(index) {
+                                            tab.view.read(cx).send_ctrl_alt_del();
+                                        }
+                                        this.restore_focus(window, cx);
+                                    }),
+                                ))
+                            })
+                            .child(
+                                button("bar-exit", "Exit full screen", Kind::Plain, &c)
+                                    .h(px(26.))
+                                    .on_click(cx.listener(|this, _, window, cx| this.toggle_full_screen(window, cx))),
+                            )
+                            .child(
+                                button("bar-disconnect", if connected { "Disconnect" } else { "Close" }, Kind::Danger, &c)
+                                    .h(px(26.))
+                                    .on_click(cx.listener(move |this, _, window, cx| this.close_tab(index, window, cx))),
+                            ),
+                    ),
+                )
+            })
+    }
+
     fn render_status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let c = theme::colors(cx);
         let text = match self.active_tab.map(|i| &self.tabs[i]) {
@@ -1729,6 +1865,7 @@ impl Render for RdmApp {
             .text_color(c.text)
             .font_family(SANS)
             .text_size(px(13.))
+            .on_action(cx.listener(|this, _: &ToggleFullScreen, window, cx| this.toggle_full_screen(window, cx)))
             .on_action(cx.listener(|this, _: &QuickConnect, window, cx| {
                 if this.palette.is_some() { this.close_dialogs(window, cx) } else { this.open_palette(window, cx) }
             }))
@@ -1746,35 +1883,39 @@ impl Render for RdmApp {
                 }
                 cx.stop_propagation();
             }))
-            .child(self.render_header(cx))
-            .when_some(self.notice.clone(), |el, notice| {
-                el.child(
+            .map(|el| match self.active_tab.filter(|_| self.full_screen) {
+                Some(index) => el.child(self.render_full_screen(index, cx)),
+                None => el
+                .child(self.render_header(cx))
+                .when_some(self.notice.clone(), |el, notice| {
+                    el.child(
+                        div()
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .gap_3()
+                            .px_3()
+                            .py_2()
+                            .border_b_1()
+                            .border_color(c.dangerline)
+                            .bg(c.panel2)
+                            .text_color(c.danger)
+                            .child(div().flex_1().child(notice))
+                            .child(button("dismiss-notice", "Dismiss", Kind::Plain, &c).h(px(24.)).on_click(cx.listener(|this, _, _, cx| {
+                                this.notice = None;
+                                cx.notify();
+                            }))),
+                    )
+                })
+                .child(
                     div()
+                        .flex_1()
+                        .min_h_0()
                         .flex()
-                        .flex_none()
-                        .items_center()
-                        .gap_3()
-                        .px_3()
-                        .py_2()
-                        .border_b_1()
-                        .border_color(c.dangerline)
-                        .bg(c.panel2)
-                        .text_color(c.danger)
-                        .child(div().flex_1().child(notice))
-                        .child(button("dismiss-notice", "Dismiss", Kind::Plain, &c).h(px(24.)).on_click(cx.listener(|this, _, _, cx| {
-                            this.notice = None;
-                            cx.notify();
-                        }))),
-                )
+                        .child(self.render_sidebar(cx))
+                        .child(div().flex_1().min_w_0().flex().flex_col().child(main).child(self.render_status_bar(cx))),
+                ),
             })
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .flex()
-                    .child(self.render_sidebar(cx))
-                    .child(div().flex_1().min_w_0().flex().flex_col().child(main).child(self.render_status_bar(cx))),
-            )
             .map(|el| {
                 if let Some(palette) = &self.palette {
                     el.child(self.render_palette(palette, cx))

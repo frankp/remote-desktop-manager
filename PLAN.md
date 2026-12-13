@@ -48,6 +48,7 @@ crates/
 - Window now follows the mockups: app-drawn title bar, bundled Inter and JetBrains Mono (OFL), sidebar with filter and collapsible groups, library table with details, new/edit/sign-in/delete as dialogs, right-click menu. Not built from the mockups yet: favourites, environment colour tags, group settings, import, and the Local resources and Gateway sections of the edit dialog.
 - `RDM_TEST_VIEW` (debug builds) opens a screen at launch for screenshots, for example `edit:<name>`, `delete:<name>`, `filter:<text>`.
 - Clipboard text works both ways (checked against xrdp). Local changes are noticed when the session gets focus and every second while it has it. On macOS, Cmd+key is sent as Ctrl+key; Cmd tapped alone is the Windows key. `RDM_TEST_CLIPBOARD` (debug builds) stands in for the OS clipboard.
+- Full screen: toolbar button, Cmd+Ctrl+F (macOS) or Ctrl+Alt+Enter (elsewhere), or the window's own control. With a session in front only the session shows; a bar appears at the top edge. `RDM_TEST_VIEW=fullscreen` / `bar` lays this out without taking over the display. The real OS full-screen switch is untested by me.
 
 Test server: `./test/xrdp/run.sh` (localhost:3390, user `rdm`, password `rdm`).
 Run the app: `cargo run -p rdm-app`.

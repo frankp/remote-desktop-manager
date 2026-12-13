@@ -418,7 +418,6 @@ impl Focusable for SessionView {
 
 impl Render for SessionView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
         let image = self.image.clone();
         let stale = std::mem::take(&mut self.stale);
         let remote = self.remote_size;
@@ -436,7 +435,8 @@ impl Render for SessionView {
             .id("session")
             .relative()
             .size_full()
-            .bg(theme.muted)
+            // Dark in both themes, like the bezel around a screen.
+            .bg(rgb(0x0a0c10))
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
                 this.key(&event.keystroke, true);
@@ -520,7 +520,7 @@ impl Render for SessionView {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .text_color(theme.muted_foreground)
+                        .text_color(rgb(0x9aa3b5))
                         .child(div().max_w(px(560.)).text_center().child(message)),
                 )
             })
