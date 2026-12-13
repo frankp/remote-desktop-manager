@@ -13,6 +13,13 @@ use rdm_session::{CertificateInfo, InputEvent, MouseButton as RemoteButton, Sess
 
 use crate::keymap;
 
+/// Emitted when the user chooses to trust the server's certificate.
+pub struct CertificateTrusted {
+    pub fingerprint: String,
+}
+
+impl EventEmitter<CertificateTrusted> for SessionView {}
+
 pub enum Status {
     Connecting,
     Connected,
@@ -32,10 +39,18 @@ pub struct SessionView {
     painted: Rc<Cell<Bounds<Pixels>>>,
     modifiers: Modifiers,
     certificate: Option<(CertificateInfo, flume::Sender<bool>)>,
+    /// Fingerprint the user trusted for this endpoint on an earlier visit.
+    trusted_fingerprint: Option<String>,
 }
 
 impl SessionView {
-    pub fn new(title: SharedString, session: SessionHandle, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        title: SharedString,
+        session: SessionHandle,
+        trusted_fingerprint: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let session = Arc::new(session);
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
@@ -73,7 +88,12 @@ impl SessionView {
             painted: Rc::new(Cell::new(Bounds::default())),
             modifiers: Modifiers::default(),
             certificate: None,
+            trusted_fingerprint,
         }
+    }
+
+    pub fn remote_size(&self) -> Size<u32> {
+        self.remote_size
     }
 
     pub fn disconnect(&self) {
@@ -86,6 +106,8 @@ impl SessionView {
             SessionEvent::CertificatePrompt { info, reply } => {
                 // Debug builds only: lets automated runs against the local test server skip the prompt.
                 if cfg!(debug_assertions) && std::env::var_os("RDM_TEST_TRUST").is_some() {
+                    let _ = reply.send(true);
+                } else if self.trusted_fingerprint.as_deref() == Some(info.fingerprint.as_str()) {
                     let _ = reply.send(true);
                 } else {
                     self.certificate = Some((info, reply));
@@ -117,8 +139,12 @@ impl SessionView {
     }
 
     fn answer_certificate(&mut self, trust: bool, cx: &mut Context<Self>) {
-        if let Some((_, reply)) = self.certificate.take() {
+        if let Some((info, reply)) = self.certificate.take() {
             let _ = reply.send(trust);
+            if trust {
+                self.trusted_fingerprint = Some(info.fingerprint.clone());
+                cx.emit(CertificateTrusted { fingerprint: info.fingerprint });
+            }
         }
         cx.notify();
     }
@@ -200,7 +226,11 @@ impl SessionView {
                     .border_color(theme.border)
                     .bg(theme.popover)
                     .text_color(theme.popover_foreground)
-                    .child(div().font_weight(FontWeight::SEMIBOLD).child("This computer's identity can't be verified"))
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child(if self.trusted_fingerprint.is_some() {
+                        "This computer's certificate has changed"
+                    } else {
+                        "This computer's identity can't be verified"
+                    }))
                     .child(div().text_sm().text_color(theme.muted_foreground).child(format!(
                         "The certificate from {} is not trusted by this computer. Compare the fingerprint with one \
                          from the server's administrator before you trust it.",
@@ -333,7 +363,7 @@ impl Render for SessionView {
                         .items_center()
                         .justify_center()
                         .text_color(theme.muted_foreground)
-                        .child(message),
+                        .child(div().max_w(px(560.)).text_center().child(message)),
                 )
             })
             .when_some(self.certificate.as_ref().map(|(info, _)| info.clone()), |el, info| {

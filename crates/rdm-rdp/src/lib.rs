@@ -37,11 +37,33 @@ pub fn connect(runtime: &tokio::runtime::Handle, params: ConnectParams) -> Sessi
             }
             Err(error) => {
                 tracing::error!(?error, "RDP session failed");
-                let _ = events.send(SessionEvent::Failed { error: format!("{error:#}") });
+                let _ = events.send(SessionEvent::Failed { error: describe_failure(&format!("{error:#}")) });
             }
         }
     });
     handle
+}
+
+/// Turns the common Windows sign-in status codes into something a person can act on.
+/// Anything unrecognised is returned unchanged so no detail is lost.
+pub fn describe_failure(technical: &str) -> String {
+    let known = [
+        (
+            "STATUS_LOGON_FAILURE",
+            "The server rejected the user name or password. For a domain account, enter the user name as \
+             DOMAIN\\user or user@domain. Accounts that only allow Kerberos sign-in are not supported yet.",
+        ),
+        ("STATUS_ACCOUNT_LOCKED_OUT", "This account is locked out. Wait, or ask an administrator to unlock it."),
+        ("STATUS_ACCOUNT_DISABLED", "This account is disabled."),
+        ("STATUS_PASSWORD_EXPIRED", "The password for this account has expired and must be changed first."),
+        ("STATUS_PASSWORD_MUST_CHANGE", "The password for this account must be changed before signing in."),
+        ("STATUS_ACCOUNT_RESTRICTION", "The server's policy does not allow this account to sign in this way."),
+        ("STATUS_LOGON_TYPE_NOT_GRANTED", "This account is not allowed to sign in through Remote Desktop."),
+    ];
+    match known.iter().find(|(code, _)| technical.contains(code)) {
+        Some((code, message)) => format!("{message} ({code})"),
+        None => technical.to_owned(),
+    }
 }
 
 fn build_config(params: &ConnectParams) -> Config {
@@ -269,4 +291,29 @@ fn copy_rect(image: &DecodedImage, rect: &InclusiveRectangle, frame: &rdm_sessio
         shared.data[to..to + len].copy_from_slice(&src[from..from + len]);
     }
     shared.generation += 1;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn logon_failure_is_explained_and_keeps_its_code() {
+        let text = describe_failure("sign-in failed: [CredSSP] status is STATUS_LOGON_FAILURE [0xc000006d]");
+        assert!(text.starts_with("The server rejected the user name or password."));
+        assert!(text.contains("DOMAIN\\user"));
+        assert!(text.ends_with("(STATUS_LOGON_FAILURE)"));
+    }
+
+    #[test]
+    fn unknown_failures_pass_through_unchanged() {
+        assert_eq!(describe_failure("could not reach host:3389"), "could not reach host:3389");
+    }
+
+    #[test]
+    fn fingerprint_is_colon_separated_upper_hex() {
+        let text = fingerprint(b"abc");
+        assert!(text.starts_with("BA:78:16:BF"));
+        assert_eq!(text.len(), 32 * 3 - 1);
+    }
 }

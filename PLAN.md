@@ -12,7 +12,7 @@ Mockups: https://claude.ai/artifact/52eNkMQuM4RvEhoNW6LgW7
 | Widgets | `gpui-component` (Longbridge) | Tree, tabs, inputs, selects, modals, dock. Confirm its current release targets the same `gpui` version before committing. |
 | RDP | IronRDP (Devolutions) | `ironrdp-connector`, `-session`, `-tokio`, `-tls`, `-cliprdr`, `-rdpdr`, `-rdpsnd`, `-displaycontrol`, `-mstsgu` (RD Gateway). CredSSP/NLA via `sspi`. |
 | Async I/O | `tokio` on a background runtime | GPUI has its own executor; sessions run on tokio and talk to the UI over channels. |
-| Storage | SQLite (`rusqlite`) | Connections, groups, trusted certificate fingerprints, settings. No secrets. |
+| Storage | One JSON file in the OS config folder | Connections, groups, trusted certificate fingerprints, theme. No secrets. Revisit SQLite if the library grows large. |
 | Secrets | `keyring` | Keychain / Credential Manager / Secret Service. |
 | Packaging | `cargo-packager` or per-OS tools | Signed `.dmg`, MSI, AppImage + `.deb`. |
 
@@ -39,6 +39,8 @@ crates/
 - Spike 0.3 started: key names map to US-layout scancodes (`crates/rdm-app/src/keymap.rs`); other layouts and system shortcuts are open.
 - `gpui-component` 0.13 pins its own GPUI snapshot (`gpui-pre` 0.3.16), so the app depends on `gpui-kit` rather than `gpui` 0.3.0 directly.
 - The `ironrdp` meta crate lags its parts; depend on `ironrdp-connector`, `ironrdp-session`, `ironrdp-tokio` etc. directly.
+
+- Phase 2 started: saved connections (JSON file, not SQLite: small, readable and easy to back up), groups in a sidebar, session tabs, new/edit form, sign-in prompt, OS keychain, and remembered certificate fingerprints. Still to do from phase 2: quick-connect palette, environment colour tags, group-level inherited settings.
 
 Test server: `./test/xrdp/run.sh` (localhost:3390, user `rdm`, password `rdm`).
 Run the app: `cargo run -p rdm-app`.

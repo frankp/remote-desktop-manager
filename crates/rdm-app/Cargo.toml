@@ -8,6 +8,7 @@ name = "rdm"
 path = "src/main.rs"
 
 [dependencies]
+rdm-core = { path = "../rdm-core" }
 rdm-session = { path = "../rdm-session" }
 rdm-rdp = { path = "../rdm-rdp" }
 gpui-kit = "0.13"
