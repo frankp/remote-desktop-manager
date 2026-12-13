@@ -1,27 +1,26 @@
-//! The main window: connection sidebar, session tabs, and the forms.
+//! The main window: title bar, connection sidebar, library, session tabs and dialogs.
 
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
-use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::{ActiveTheme as _, Sizable as _, Theme, ThemeMode};
+use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem};
+use gpui_kit::component::{Icon, IconName, TitleBar};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use rdm_core::{Connection, Library, ThemeChoice, secrets};
 use rdm_session::ConnectParams;
 
 use crate::session_view::{CertificateTrusted, SessionView, Status};
+use crate::theme::{self, Colors, MONO, SANS};
 
 const SIDEBAR_WIDTH: f32 = 250.;
+const DETAILS_WIDTH: f32 = 290.;
 const HEADER_HEIGHT: f32 = 40.;
-const TAB_BAR_HEIGHT: f32 = 36.;
+const TAB_BAR_HEIGHT: f32 = 34.;
+const TOOLBAR_HEIGHT: f32 = 38.;
 const STATUS_BAR_HEIGHT: f32 = 26.;
-
-const CONNECTED: u32 = 0x4cc38a;
-const CONNECTING: u32 = 0xe5b454;
-const IDLE: u32 = 0x8a93a6;
 
 actions!(rdm, [QuickConnect]);
 
@@ -101,6 +100,46 @@ struct Palette {
     highlighted: usize,
 }
 
+/// One group as the sidebar shows it.
+#[derive(Debug, PartialEq)]
+struct GroupView {
+    /// The group's name as stored; empty for connections without a group.
+    key: String,
+    title: String,
+    expanded: bool,
+    connections: Vec<Connection>,
+}
+
+/// Whether a connection matches the filter text (already lower-cased).
+fn matches_filter(connection: &Connection, needle: &str) -> bool {
+    needle.is_empty()
+        || [&connection.name, &connection.host, &connection.username, &connection.group]
+            .iter()
+            .any(|field| field.to_lowercase().contains(needle))
+}
+
+/// Groups for the sidebar: only those with a match, and all expanded while filtering so
+/// a match is never hidden inside a collapsed group.
+fn group_views(library: &Library, filter: &str) -> Vec<GroupView> {
+    let needle = filter.trim().to_lowercase();
+    library
+        .grouped()
+        .into_iter()
+        .filter_map(|(key, items)| {
+            let connections: Vec<Connection> = items.into_iter().filter(|c| matches_filter(c, &needle)).cloned().collect();
+            if connections.is_empty() {
+                return None;
+            }
+            Some(GroupView {
+                title: if key.is_empty() { "Ungrouped".to_owned() } else { key.clone() },
+                expanded: !needle.is_empty() || !library.collapsed_groups.contains(&key),
+                key,
+                connections,
+            })
+        })
+        .collect()
+}
+
 fn runtime() -> &'static tokio::runtime::Runtime {
     static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
     RUNTIME.get_or_init(|| tokio::runtime::Runtime::new().expect("tokio runtime"))
@@ -111,14 +150,22 @@ struct Tab {
     view: Entity<SessionView>,
 }
 
-/// The new/edit connection form. `id` is `None` for a new connection.
+#[derive(Clone, Copy, PartialEq)]
+enum Section {
+    General,
+    Display,
+}
+
+/// The new/edit connection dialog. `id` is `None` for a new connection.
 struct Editor {
     id: Option<String>,
+    section: Section,
     name: Entity<InputState>,
     host: Entity<InputState>,
     port: Entity<InputState>,
     group: Entity<InputState>,
-    account: Entity<InputState>,
+    user: Entity<InputState>,
+    domain: Entity<InputState>,
     password: Entity<InputState>,
     resize_with_window: bool,
     error: Option<String>,
@@ -132,16 +179,36 @@ struct SignIn {
     save: bool,
 }
 
+/// What a connection is doing right now.
+#[derive(Clone, Copy, PartialEq)]
+enum Live {
+    Idle,
+    Connecting,
+    Connected,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Plain,
+    Primary,
+    Danger,
+}
+
 pub struct RdmApp {
     library: Library,
     library_path: PathBuf,
     /// Shown instead of silently losing data when loading or saving fails.
     notice: Option<String>,
+    /// True when the file on disk could not be read; it is then never overwritten.
+    load_failed: bool,
     selected: Option<String>,
     tabs: Vec<Tab>,
+    /// The session tab in front; `None` shows the connection library.
     active_tab: Option<usize>,
+    filter: Entity<InputState>,
     editor: Option<Editor>,
     sign_in: Option<SignIn>,
+    confirm_delete: Option<String>,
     palette: Option<Palette>,
     /// Holds keyboard focus when nothing else does, so app shortcuts always work.
     focus: FocusHandle,
@@ -154,73 +221,180 @@ fn input(window: &mut Window, cx: &mut App, value: &str, placeholder: &'static s
     cx.new(|cx| InputState::new(window, cx).default_value(value).placeholder(placeholder).masked(masked))
 }
 
+fn dot(color: Hsla) -> Div {
+    div().size(px(8.)).rounded_full().flex_none().bg(color)
+}
+
+fn icon(name: IconName, color: Hsla) -> Icon {
+    Icon::new(name).size(px(14.)).text_color(color)
+}
+
+/// The app's button: compact, bordered, in one of three weights.
+fn button(id: impl Into<ElementId>, label: impl Into<SharedString>, kind: Kind, c: &Colors) -> Stateful<Div> {
+    let (background, border, text, hover) = match kind {
+        Kind::Plain => (c.ctl, c.line2, c.text, c.sel2),
+        Kind::Primary => (c.accent, c.accent, c.on_accent, c.accent_hover),
+        Kind::Danger => (c.ctl, c.dangerline, c.danger, c.sel2),
+    };
+    div()
+        .id(id)
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .gap(px(6.))
+        .h(px(28.))
+        .px(px(11.))
+        .rounded(px(5.))
+        .border_1()
+        .border_color(border)
+        .bg(background)
+        .text_color(text)
+        .text_size(px(12.))
+        .cursor_pointer()
+        .hover(move |style| style.bg(hover))
+        .child(label.into())
+}
+
+/// A small uppercase section heading.
+fn heading(text: &'static str, c: &Colors) -> Div {
+    div().text_size(px(11.)).font_weight(FontWeight::SEMIBOLD).text_color(c.mute).child(text)
+}
+
+fn field(label: &'static str, state: &Entity<InputState>, c: &Colors) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(6.))
+        .child(div().text_size(px(12.)).text_color(c.mute).child(label))
+        .child(Input::new(state))
+}
+
+/// Dims the window and centres a dialog over it, blocking the mouse from what is behind.
+fn modal(c: &Colors, top: Option<f32>, card: impl IntoElement) -> Div {
+    div()
+        .absolute()
+        .inset_0()
+        .occlude()
+        .flex()
+        .justify_center()
+        .map(|el| match top {
+            Some(top) => el.items_start().pt(px(top)),
+            None => el.items_center(),
+        })
+        .bg(c.back.opacity(0.72))
+        .child(card)
+}
+
+fn card(id: &'static str, width: f32, c: &Colors) -> Stateful<Div> {
+    div()
+        .id(id)
+        .w(px(width))
+        .flex()
+        .flex_col()
+        .bg(c.panel)
+        .text_color(c.text)
+        .border_1()
+        .border_color(c.line)
+        .rounded(px(10.))
+        .shadow_lg()
+        .overflow_hidden()
+}
+
 impl RdmApp {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let library_path = Library::default_path();
         let (library, notice) = match Library::load(&library_path) {
             Ok(library) => (library, None),
-            // Keep the unreadable file untouched: saving is refused while the notice is set.
             Err(error) => (Library::default(), Some(format!("Your connections could not be loaded: {error:#}"))),
         };
         let load_failed = notice.is_some();
-        let this = Self {
+        let filter = input(window, cx, "", "Filter connections", false);
+        cx.subscribe_in(&filter, window, |_, _, event: &InputEvent, _, cx| {
+            if matches!(event, InputEvent::Change) {
+                cx.notify();
+            }
+        })
+        .detach();
+        let mut this = Self {
             library,
             library_path,
             notice,
+            load_failed,
             selected: None,
             tabs: Vec::new(),
             active_tab: None,
+            filter,
             editor: None,
             sign_in: None,
+            confirm_delete: None,
             palette: None,
             focus: cx.focus_handle(),
             transient: Vec::new(),
         };
         cx.observe_window_appearance(window, |this, window, cx| {
             if this.library.theme == ThemeChoice::System {
-                Theme::sync_system_appearance(Some(window), cx);
+                theme::apply(ThemeChoice::System, window, cx);
             }
         })
         .detach();
-        this.apply_theme(window, cx);
-        let mut this = this;
-        // Debug builds only: open a named connection at launch with a password from the
-        // environment, so automated runs need neither clicks nor the keychain.
+        theme::apply(this.library.theme, window, cx);
         if cfg!(debug_assertions) && !load_failed {
-            if let (Ok(name), Ok(password)) = (std::env::var("RDM_TEST_OPEN"), std::env::var("RDM_TEST_PASSWORD")) {
-                if let Some(connection) = this.library.connections.iter().find(|c| c.name == name).cloned() {
-                    this.start_session(&connection, password, window, cx);
-                }
-            }
-            if let Ok(query) = std::env::var("RDM_TEST_PALETTE") {
-                this.open_palette(window, cx);
-                if let Some(palette) = &this.palette {
-                    palette.query.update(cx, |state, cx| state.set_value(query, window, cx));
-                }
-            }
+            this.run_test_hooks(window, cx);
         }
         this
     }
 
-    fn apply_theme(&self, window: &mut Window, cx: &mut App) {
-        match self.library.theme {
-            ThemeChoice::System => Theme::sync_system_appearance(Some(window), cx),
-            ThemeChoice::Light => Theme::change(ThemeMode::Light, Some(window), cx),
-            ThemeChoice::Dark => Theme::change(ThemeMode::Dark, Some(window), cx),
+    /// Debug builds only: drive the window from the environment, so automated runs need
+    /// neither clicks nor the keychain.
+    fn run_test_hooks(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let by_name = |this: &Self, name: &str| this.library.connections.iter().find(|c| c.name == name).cloned();
+        if let (Ok(name), Ok(password)) = (std::env::var("RDM_TEST_OPEN"), std::env::var("RDM_TEST_PASSWORD")) {
+            if let Some(connection) = by_name(self, &name) {
+                self.start_session(&connection, password, window, cx);
+            }
+        }
+        if let Ok(query) = std::env::var("RDM_TEST_PALETTE") {
+            self.open_palette(window, cx);
+            if let Some(palette) = &self.palette {
+                palette.query.update(cx, |state, cx| state.set_value(query, window, cx));
+            }
+        }
+        for step in std::env::var("RDM_TEST_VIEW").unwrap_or_default().split(';') {
+            let (verb, argument) = step.split_once(':').unwrap_or((step, ""));
+            let id = by_name(self, argument).map(|c| c.id);
+            match (verb, id) {
+                ("new", _) => self.edit(None, window, cx),
+                ("library", _) => self.show_library(window, cx),
+                ("filter", _) => self.filter.update(cx, |state, cx| state.set_value(argument.to_owned(), window, cx)),
+                ("collapse", _) => self.toggle_group(argument, cx),
+                ("display", _) => {
+                    if let Some(editor) = self.editor.as_mut() {
+                        editor.section = Section::Display;
+                    }
+                }
+                ("select", Some(id)) => self.select(&id, window, cx),
+                ("edit", Some(id)) => self.edit(Some(&id), window, cx),
+                ("signin", Some(id)) => self.ask_sign_in(&id, window, cx),
+                ("delete", Some(id)) => self.ask_delete(&id, window, cx),
+                _ => {}
+            }
         }
     }
 
     /// Saves the library unless the file on disk failed to load (so it is never overwritten blindly).
     fn save(&mut self) {
-        if self.notice.as_deref().is_some_and(|n| n.starts_with("Your connections could not be loaded")) {
+        if self.load_failed {
             return;
         }
-        self.notice = self.library.save(&self.library_path).err().map(|e| format!("Could not save your connections: {e:#}"));
+        if let Err(error) = self.library.save(&self.library_path) {
+            self.notice = Some(format!("Could not save your connections: {error:#}"));
+        }
     }
 
     fn set_theme(&mut self, choice: ThemeChoice, window: &mut Window, cx: &mut Context<Self>) {
         self.library.theme = choice;
-        self.apply_theme(window, cx);
+        theme::apply(choice, window, cx);
         self.save();
         cx.notify();
     }
@@ -229,6 +403,44 @@ impl RdmApp {
     fn connection(&self, id: &str) -> Option<&Connection> {
         self.library.get(id).or_else(|| self.transient.iter().find(|c| c.id == id))
     }
+
+    fn filter_text(&self, cx: &App) -> String {
+        self.filter.read(cx).value().to_string()
+    }
+
+    fn live(&self, connection_id: &str, cx: &App) -> Live {
+        match self.tab_for(connection_id).map(|i| &self.tabs[i].view.read(cx).status) {
+            Some(Status::Connected) => Live::Connected,
+            Some(Status::Connecting) => Live::Connecting,
+            _ => Live::Idle,
+        }
+    }
+
+    fn has_dialog(&self) -> bool {
+        self.palette.is_some() || self.editor.is_some() || self.sign_in.is_some() || self.confirm_delete.is_some()
+    }
+
+    /// Puts keyboard focus back on the session in front, or on the window itself.
+    fn restore_focus(&self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.active_tab {
+            Some(index) => {
+                let focus = self.tabs[index].view.read(cx).focus_handle(cx);
+                window.focus(&focus, cx);
+            }
+            None => window.focus(&self.focus, cx),
+        }
+    }
+
+    fn close_dialogs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.palette = None;
+        self.editor = None;
+        self.sign_in = None;
+        self.confirm_delete = None;
+        self.restore_focus(window, cx);
+        cx.notify();
+    }
+
+    // ---- Quick-connect palette ----
 
     fn open_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let query = input(window, cx, "", "Search or connect to a host", false);
@@ -245,18 +457,11 @@ impl RdmApp {
         .detach();
         let focus = query.read(cx).focus_handle(cx);
         window.focus(&focus, cx);
+        self.editor = None;
+        self.sign_in = None;
+        self.confirm_delete = None;
         self.palette = Some(Palette { query, highlighted: 0 });
         cx.notify();
-    }
-
-    fn close_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.palette.take().is_some() {
-            if let Some(index) = self.active_tab.filter(|_| self.editor.is_none() && self.sign_in.is_none()) {
-                let focus = self.tabs[index].view.read(cx).focus_handle(cx);
-                window.focus(&focus, cx);
-            }
-            cx.notify();
-        }
     }
 
     fn current_palette_items(&self, cx: &App) -> Vec<PaletteItem> {
@@ -284,6 +489,7 @@ impl RdmApp {
 
     fn run_palette_action(&mut self, action: PaletteAction, window: &mut Window, cx: &mut Context<Self>) {
         self.palette = None;
+        self.restore_focus(window, cx);
         match action {
             PaletteAction::Open(id) => self.open(&id, window, cx),
             PaletteAction::Direct { host, port } => {
@@ -303,105 +509,33 @@ impl RdmApp {
         cx.notify();
     }
 
-    fn render_palette(&self, palette: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        let items = self.current_palette_items(cx);
-        let mut list = div().flex().flex_col().p_1();
-        if items.is_empty() {
-            list = list.child(
-                div().p_3().text_sm().text_color(theme.muted_foreground).child("Type a name, or a host to connect to."),
-            );
-        }
-        for (index, item) in items.into_iter().enumerate() {
-            let highlighted = index == palette.highlighted;
-            let action = item.action.clone();
-            list = list.child(
-                div()
-                    .id(("palette-item", index))
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .h(px(36.))
-                    .px_3()
-                    .rounded_md()
-                    .cursor_pointer()
-                    .text_sm()
-                    .when(highlighted, |el| el.bg(theme.list_active))
-                    .when(!highlighted, |el| el.hover(|style| style.bg(theme.list_hover)))
-                    .child(div().flex_none().child(item.label))
-                    .child(div().flex_1().truncate().text_xs().text_color(theme.muted_foreground).child(item.detail))
-                    .on_click(cx.listener(move |this, _, window, cx| this.run_palette_action(action.clone(), window, cx))),
-            );
-        }
-        div()
-            .id("palette-backdrop")
-            .absolute()
-            .inset_0()
-            .flex()
-            .justify_center()
-            .items_start()
-            .pt(px(90.))
-            .bg(theme.background.opacity(0.5))
-            .on_click(cx.listener(|this, _, window, cx| this.close_palette(window, cx)))
-            .child(
-                div()
-                    .id("palette")
-                    .w(px(620.))
-                    .rounded_lg()
-                    .border_1()
-                    .border_color(theme.border)
-                    .bg(theme.popover)
-                    .text_color(theme.popover_foreground)
-                    .shadow_lg()
-                    .on_click(|_, _, cx| cx.stop_propagation())
-                    .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                        match event.keystroke.key.as_str() {
-                            "down" => this.move_highlight(true, cx),
-                            "up" => this.move_highlight(false, cx),
-                            "escape" => this.close_palette(window, cx),
-                            _ => return,
-                        }
-                        cx.stop_propagation();
-                    }))
-                    .child(div().p_2().border_b_1().border_color(theme.border).child(Input::new(&palette.query)))
-                    .child(list)
-                    .child(
-                        div()
-                            .px_3()
-                            .py_2()
-                            .border_t_1()
-                            .border_color(theme.border)
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child("↑ ↓ to move · Enter to connect · Esc to close"),
-                    ),
-            )
-    }
+    // ---- Tabs and sessions ----
 
     fn tab_for(&self, connection_id: &str) -> Option<usize> {
         self.tabs.iter().position(|tab| tab.connection_id == connection_id)
     }
 
-    fn activate_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        self.active_tab = Some(index);
-        self.editor = None;
-        self.sign_in = None;
-        self.selected = Some(self.tabs[index].connection_id.clone());
-        let focus = self.tabs[index].view.read(cx).focus_handle(cx);
-        window.focus(&focus, cx);
+    fn show_library(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.active_tab = None;
+        window.focus(&self.focus, cx);
         cx.notify();
     }
 
+    fn activate_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.active_tab = Some(index);
+        self.selected = Some(self.tabs[index].connection_id.clone());
+        self.restore_focus(window, cx);
+        cx.notify();
+    }
+
+    /// One click: go to the connection's session if it has one, otherwise show its details.
     fn select(&mut self, connection_id: &str, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(index) = self.tab_for(connection_id) {
             self.activate_tab(index, window, cx);
             return;
         }
         self.selected = Some(connection_id.to_owned());
-        self.active_tab = None;
-        self.editor = None;
-        self.sign_in = None;
-        cx.notify();
+        self.show_library(window, cx);
     }
 
     /// Opens the connection, asking for a password first when none is saved.
@@ -420,62 +554,36 @@ impl RdmApp {
         };
         match saved {
             Some(password) if !connection.username.is_empty() => self.start_session(&connection, password, window, cx),
-            _ => {
-                self.selected = Some(connection.id.clone());
-                self.active_tab = None;
-                self.editor = None;
-                self.sign_in = Some(SignIn {
-                    connection_id: connection.id.clone(),
-                    account: input(window, cx, &connection.account(), "User name, or DOMAIN\\user", false),
-                    password: input(window, cx, "", "Password", true),
-                    save: false,
-                });
-                cx.notify();
-            }
+            _ => self.ask_sign_in(connection_id, window, cx),
         }
+    }
+
+    fn ask_sign_in(&mut self, connection_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(connection) = self.connection(connection_id).cloned() else { return };
+        let account = input(window, cx, &connection.account(), "User name, or DOMAIN\\user", false);
+        let password = input(window, cx, "", "Password", true);
+        for state in [&account, &password] {
+            cx.subscribe_in(state, window, |this, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.submit_sign_in(window, cx);
+                }
+            })
+            .detach();
+        }
+        let first = if connection.username.is_empty() { &account } else { &password };
+        let focus = first.read(cx).focus_handle(cx);
+        window.focus(&focus, cx);
+        self.selected = Some(connection.id.clone());
+        self.editor = None;
+        self.confirm_delete = None;
+        self.sign_in = Some(SignIn { connection_id: connection.id, account, password, save: false });
+        cx.notify();
     }
 
     /// Closes the failed tab and asks for credentials again, ignoring any saved password.
     fn sign_in_again(&mut self, connection_id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        while let Some(index) = self.tab_for(connection_id) {
-            self.close_tab(index, window, cx);
-        }
-        let Some(connection) = self.connection(connection_id).cloned() else { return };
-        self.selected = Some(connection.id.clone());
-        self.active_tab = None;
-        self.editor = None;
-        self.sign_in = Some(SignIn {
-            connection_id: connection.id.clone(),
-            account: input(window, cx, &connection.account(), "User name, or DOMAIN\\user", false),
-            password: input(window, cx, "", "Password", true),
-            save: false,
-        });
-        cx.notify();
-    }
-
-    /// Shown under a session that ended, so a wrong saved password is not a dead end.
-    fn render_ended_actions(&self, index: usize, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        let id = self.tabs[index].connection_id.clone();
-        div()
-            .flex()
-            .flex_none()
-            .justify_center()
-            .gap_2()
-            .py_3()
-            .border_t_1()
-            .border_color(theme.border)
-            .child(
-                Button::new("sign-in-again")
-                    .primary()
-                    .label("Sign in again")
-                    .on_click(cx.listener(move |this, _, window, cx| this.sign_in_again(&id, window, cx))),
-            )
-            .child(
-                Button::new("close-ended")
-                    .label("Close tab")
-                    .on_click(cx.listener(move |this, _, window, cx| this.close_tab(index, window, cx))),
-            )
+        self.disconnect(connection_id, window, cx);
+        self.ask_sign_in(connection_id, window, cx);
     }
 
     fn submit_sign_in(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -483,7 +591,7 @@ impl RdmApp {
         let Some(mut connection) = self.connection(&sign_in.connection_id).cloned() else { return };
         let account = sign_in.account.read(cx).value().to_string();
         let password = sign_in.password.read(cx).value().to_string();
-        connection.set_account(&account);
+        connection.set_account(account.trim());
         if sign_in.save {
             if let Err(error) = secrets::set_password(&connection.id, &password) {
                 self.notice = Some(format!("The password could not be saved: {error:#}"));
@@ -500,9 +608,9 @@ impl RdmApp {
         // pixels, so the picture is sharp on HiDPI displays.
         let scale = window.scale_factor().clamp(1., 3.);
         let viewport = window.viewport_size();
+        let chrome = HEADER_HEIGHT + TAB_BAR_HEIGHT + TOOLBAR_HEIGHT + STATUS_BAR_HEIGHT;
         let logical_width = (f32::from(viewport.width) - SIDEBAR_WIDTH).clamp(800., 3840.);
-        let logical_height =
-            (f32::from(viewport.height) - HEADER_HEIGHT - TAB_BAR_HEIGHT - STATUS_BAR_HEIGHT).clamp(600., 2160.);
+        let logical_height = (f32::from(viewport.height) - chrome).clamp(600., 2160.);
         let width = (logical_width * scale).min(8192.) as u16 & !1;
         let height = (logical_height * scale).min(8192.) as u16 & !1;
         // Debug builds only: start at the wrong size so the resize path can be exercised unattended.
@@ -534,12 +642,15 @@ impl RdmApp {
             cx.notify();
         })
         .detach();
+        if let Some(saved) = self.library.connections.iter_mut().find(|c| c.id == connection.id) {
+            saved.last_connected = Some(rdm_core::now_timestamp());
+            self.save();
+        }
         self.tabs.push(Tab { connection_id: connection.id.clone(), view });
-        self.active_tab = Some(self.tabs.len() - 1);
         self.selected = Some(connection.id.clone());
         self.editor = None;
         self.sign_in = None;
-        cx.notify();
+        self.activate_tab(self.tabs.len() - 1, window, cx);
     }
 
     fn close_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -554,29 +665,50 @@ impl RdmApp {
             Some(active) if active == index => None,
             other => other,
         };
-        if let Some(active) = self.active_tab {
-            let focus = self.tabs[active].view.read(cx).focus_handle(cx);
-            window.focus(&focus, cx);
+        if !self.has_dialog() {
+            self.restore_focus(window, cx);
         }
         cx.notify();
     }
 
+    fn disconnect(&mut self, connection_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        while let Some(index) = self.tab_for(connection_id) {
+            self.close_tab(index, window, cx);
+        }
+    }
+
+    // ---- Editing ----
+
     fn edit(&mut self, connection_id: Option<&str>, window: &mut Window, cx: &mut Context<Self>) {
         let existing = connection_id.and_then(|id| self.library.get(id)).cloned();
         let c = existing.clone().unwrap_or_else(|| Connection::new("", ""));
-        self.editor = Some(Editor {
+        let editor = Editor {
             id: existing.map(|c| c.id),
+            section: Section::General,
             name: input(window, cx, &c.name, "Name shown in the list", false),
-            host: input(window, cx, &c.host, "Host name or IP address", false),
+            host: input(window, cx, &c.host, "server.example.com", false),
             port: input(window, cx, &c.port.to_string(), "3389", false),
-            group: input(window, cx, &c.group, "Group, for example Production", false),
-            account: input(window, cx, &c.account(), "User name, or DOMAIN\\user", false),
+            group: input(window, cx, &c.group, "For example Production", false),
+            user: input(window, cx, &c.username, "User name", false),
+            domain: input(window, cx, c.domain.as_deref().unwrap_or_default(), "Optional", false),
             password: input(window, cx, "", "Leave empty to keep the saved password", true),
             resize_with_window: c.resize_with_window,
             error: None,
-        });
-        self.active_tab = None;
+        };
+        for state in [&editor.name, &editor.host, &editor.port, &editor.group, &editor.user, &editor.domain, &editor.password] {
+            cx.subscribe_in(state, window, |this, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.save_editor(false, window, cx);
+                }
+            })
+            .detach();
+        }
+        let focus = editor.name.read(cx).focus_handle(cx);
+        window.focus(&focus, cx);
+        self.editor = Some(editor);
         self.sign_in = None;
+        self.confirm_delete = None;
+        self.palette = None;
         cx.notify();
     }
 
@@ -587,11 +719,13 @@ impl RdmApp {
         let port = text(&editor.port, cx);
         let Ok(port) = (if port.is_empty() { Ok(3389) } else { port.parse::<u16>() }) else {
             editor.error = Some("Port must be a number from 1 to 65535.".into());
+            editor.section = Section::General;
             cx.notify();
             return;
         };
         if host.is_empty() || port == 0 {
             editor.error = Some("Enter a host name or IP address.".into());
+            editor.section = Section::General;
             cx.notify();
             return;
         }
@@ -604,7 +738,14 @@ impl RdmApp {
         connection.host = host;
         connection.port = port;
         connection.group = text(&editor.group, cx);
-        connection.set_account(&text(&editor.account, cx));
+        let (user, domain) = (text(&editor.user, cx), text(&editor.domain, cx));
+        if domain.is_empty() {
+            // Accepts DOMAIN\user or user@domain typed into the user name field.
+            connection.set_account(&user);
+        } else {
+            connection.username = user;
+            connection.domain = Some(domain);
+        }
         connection.resize_with_window = editor.resize_with_window;
         let password = editor.password.read(cx).value().to_string();
         if !password.is_empty() {
@@ -620,197 +761,327 @@ impl RdmApp {
         }
         self.library.upsert(connection);
         self.save();
-        self.editor = None;
         self.selected = Some(id.clone());
+        self.close_dialogs(window, cx);
         if connect {
             self.open(&id, window, cx);
         }
+    }
+
+    fn ask_delete(&mut self, connection_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.library.get(connection_id).is_none() {
+            return;
+        }
+        self.editor = None;
+        self.sign_in = None;
+        self.palette = None;
+        self.confirm_delete = Some(connection_id.to_owned());
+        // Take the keyboard away from any session while the question is open.
+        window.focus(&self.focus, cx);
         cx.notify();
     }
 
     fn delete(&mut self, connection_id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        while let Some(index) = self.tab_for(connection_id) {
-            self.close_tab(index, window, cx);
-        }
+        self.disconnect(connection_id, window, cx);
         if let Some(connection) = self.library.remove(connection_id) {
-            self.library.trusted_certificates.remove(&connection.endpoint());
+            // Another connection may point at the same computer; keep its trust then.
+            let endpoint = connection.endpoint();
+            if !self.library.connections.iter().any(|c| c.endpoint() == endpoint) {
+                self.library.trusted_certificates.remove(&endpoint);
+            }
             if let Err(error) = secrets::delete_password(connection_id) {
                 self.notice = Some(format!("The saved password could not be removed: {error:#}"));
             }
         }
         self.save();
-        self.editor = None;
-        self.selected = None;
+        if self.selected.as_deref() == Some(connection_id) {
+            self.selected = None;
+        }
+        self.close_dialogs(window, cx);
+    }
+
+    fn toggle_group(&mut self, key: &str, cx: &mut Context<Self>) {
+        if !self.library.collapsed_groups.remove(key) {
+            self.library.collapsed_groups.insert(key.to_owned());
+        }
+        self.save();
         cx.notify();
     }
 
-    fn status_color(&self, connection_id: &str, cx: &App) -> u32 {
-        match self.tab_for(connection_id).map(|i| &self.tabs[i].view.read(cx).status) {
-            Some(Status::Connected) => CONNECTED,
-            Some(Status::Connecting) => CONNECTING,
-            _ => IDLE,
-        }
-    }
+    // ---- Rendering ----
 
-    fn dot(color: u32) -> Div {
-        div().size(px(8.)).rounded_full().flex_none().bg(rgb(color))
+    /// The right-click menu for a connection, in the sidebar and the library table.
+    fn connection_menu(
+        &self,
+        connection_id: &str,
+        cx: &mut Context<Self>,
+    ) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
+        type Handler = fn(&mut RdmApp, &str, &mut Window, &mut Context<RdmApp>);
+        let app = cx.weak_entity();
+        let id = connection_id.to_owned();
+        let open = self.tab_for(connection_id).is_some();
+        move |menu, _, _| {
+            let item = |label: &'static str, handler: Handler| {
+                let (app, id) = (app.clone(), id.clone());
+                PopupMenuItem::new(label).on_click(move |_, window, cx| {
+                    app.update(cx, |this, cx| handler(this, &id, window, cx)).ok();
+                })
+            };
+            let menu = if open {
+                menu.item(item("Switch to session", |this, id, window, cx| this.open(id, window, cx)))
+                    .item(item("Disconnect", |this, id, window, cx| this.disconnect(id, window, cx)))
+            } else {
+                menu.item(item("Connect", |this, id, window, cx| this.open(id, window, cx)))
+            };
+            menu.separator()
+                .item(item("Edit", |this, id, window, cx| this.edit(Some(id), window, cx)))
+                .item(item("Delete", |this, id, window, cx| this.ask_delete(id, window, cx)).danger())
+        }
     }
 
     fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
+        let c = theme::colors(cx);
         let current = self.library.theme;
-        let choice = |id: &'static str, label: &'static str, value: ThemeChoice| {
-            let button = Button::new(id).label(label).small();
-            let button = if value == current { button.primary() } else { button.ghost() };
-            button.on_click(cx.listener(move |this, _, window, cx| this.set_theme(value, window, cx)))
-        };
-        div()
+        // Keeps a press on a control from starting a window drag.
+        let no_drag = |_: &MouseDownEvent, window: &mut Window, _: &mut App| window.prevent_default();
+        let mut themes = div()
+            .flex()
+            .flex_none()
+            .h(px(26.))
+            .border_1()
+            .border_color(c.line2)
+            .rounded(px(5.))
+            .overflow_hidden()
+            .bg(c.ctl);
+        for (id, label, value) in [
+            ("theme-system", "System", ThemeChoice::System),
+            ("theme-light", "Light", ThemeChoice::Light),
+            ("theme-dark", "Dark", ThemeChoice::Dark),
+        ] {
+            let selected = value == current;
+            themes = themes.child(
+                div()
+                    .id(id)
+                    .flex()
+                    .items_center()
+                    .px(px(10.))
+                    .text_size(px(12.))
+                    .cursor_pointer()
+                    .when(selected, |el| el.bg(c.sel).text_color(c.strong).font_weight(FontWeight::MEDIUM))
+                    .when(!selected, |el| el.text_color(c.mute).hover(|style| style.bg(c.sel2)))
+                    .child(label)
+                    .on_mouse_down(MouseButton::Left, no_drag)
+                    .on_click(cx.listener(move |this, _, window, cx| this.set_theme(value, window, cx))),
+            );
+        }
+        let search = div()
+            .id("quick-connect")
             .flex()
             .flex_none()
             .items_center()
-            .gap_3()
-            .h(px(HEADER_HEIGHT))
-            .px_3()
-            .border_b_1()
-            .border_color(theme.border)
-            .bg(theme.title_bar)
-            .child(div().font_weight(FontWeight::SEMIBOLD).child("Remote Desktop Manager"))
-            .child(div().flex_1())
+            .gap_2()
+            .w(px(380.))
+            .h(px(26.))
+            .px(px(10.))
+            .border_1()
+            .border_color(c.line2)
+            .rounded(px(6.))
+            .bg(c.bg)
+            .text_color(c.faint)
+            .cursor_pointer()
+            .hover(|style| style.border_color(c.faint))
+            .child(icon(IconName::Search, c.faint))
+            .child(div().flex_1().child("Search or connect to a host"))
             .child(
-                Button::new("quick-connect")
-                    .small()
-                    .label(if cfg!(target_os = "macos") { "Search or connect   ⌘K" } else { "Search or connect   Ctrl K" })
-                    .on_click(cx.listener(|this, _, window, cx| this.open_palette(window, cx))),
-            )
-            .child(div().flex_1())
-            .child(
+                // The Mac symbol is too small in the monospace face.
                 div()
-                    .flex()
-                    .gap_1()
-                    .child(choice("theme-system", "System", ThemeChoice::System))
-                    .child(choice("theme-light", "Light", ThemeChoice::Light))
-                    .child(choice("theme-dark", "Dark", ThemeChoice::Dark)),
+                    .when(cfg!(not(target_os = "macos")), |el| el.font_family(MONO).text_size(px(11.)))
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(if cfg!(target_os = "macos") { "⌘K" } else { "Ctrl K" }),
             )
-            .child(
-                Button::new("new-connection")
-                    .primary()
-                    .small()
-                    .label("New connection")
-                    .on_click(cx.listener(|this, _, window, cx| this.edit(None, window, cx))),
-            )
+            .on_mouse_down(MouseButton::Left, no_drag)
+            .on_click(cx.listener(|this, _, window, cx| this.open_palette(window, cx)));
+        let new_connection = button("new-connection", "New connection", Kind::Primary, &c)
+            .h(px(26.))
+            .child(icon(IconName::Plus, c.on_accent))
+            .flex_row_reverse()
+            .on_mouse_down(MouseButton::Left, no_drag)
+            .on_click(cx.listener(|this, _, window, cx| this.edit(None, window, cx)));
+        TitleBar::new().h(px(HEADER_HEIGHT)).bg(c.panel).border_color(c.line).child(
+            div()
+                .flex()
+                .flex_1()
+                .items_center()
+                .gap_3()
+                .pr_3()
+                .child(div().flex_1().truncate().font_weight(FontWeight::SEMIBOLD).child("Remote Desktop Manager"))
+                .child(search)
+                .child(div().flex_1().flex().justify_end().gap_2().child(themes).child(new_connection)),
+        )
     }
 
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        let mut list = div().id("connections").flex_1().min_h_0().overflow_y_scroll().p_2().flex().flex_col();
-        if self.library.connections.is_empty() {
-            list = list.child(
-                div()
-                    .p_2()
-                    .text_sm()
-                    .text_color(theme.muted_foreground)
-                    .child("No connections yet. Choose New connection to add your first computer."),
-            );
+        let c = theme::colors(cx);
+        let filter = self.filter_text(cx);
+        let groups = group_views(&self.library, &filter);
+        let mut list = div().id("connections").flex_1().min_h_0().overflow_y_scroll().px(px(6.)).pb_2().flex().flex_col().gap(px(1.));
+        if groups.is_empty() {
+            list = list.child(div().px(px(8.)).py_2().text_color(c.mute).line_height(px(19.)).child(
+                if self.library.connections.is_empty() {
+                    "No connections yet. Choose New connection to add your first computer.".to_owned()
+                } else {
+                    format!("No connection matches \"{}\".", filter.trim())
+                },
+            ));
         }
-        for (group, connections) in self.library.grouped() {
-            let heading = if group.is_empty() { "Ungrouped".to_owned() } else { group };
+        for (index, group) in groups.into_iter().enumerate() {
+            let key = group.key.clone();
             list = list.child(
                 div()
-                    .px_2()
-                    .pt_3()
-                    .pb_1()
-                    .text_xs()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme.muted_foreground)
-                    .child(heading.to_uppercase()),
+                    .id(SharedString::from(format!("group-{}", group.key)))
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(6.))
+                    .h(px(26.))
+                    .px(px(8.))
+                    .when(index > 0, |el| el.mt(px(8.)))
+                    .rounded(px(5.))
+                    .cursor_pointer()
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(c.mute)
+                    .hover(|style| style.bg(c.sel2))
+                    .child(icon(if group.expanded { IconName::ChevronDown } else { IconName::ChevronRight }, c.mute))
+                    .child(div().flex_1().truncate().child(group.title.clone()))
+                    .when(!group.expanded, |el| el.child(div().text_size(px(11.)).child(group.connections.len().to_string())))
+                    .on_click(cx.listener(move |this, _, _, cx| this.toggle_group(&key, cx))),
             );
-            for connection in connections {
+            if !group.expanded {
+                continue;
+            }
+            for connection in group.connections {
                 let id = connection.id.clone();
                 let selected = self.selected.as_deref() == Some(connection.id.as_str());
+                let status = match self.live(&connection.id, cx) {
+                    Live::Connected => c.okdot,
+                    Live::Connecting => c.warndot,
+                    Live::Idle => c.idle,
+                };
                 list = list.child(
                     div()
                         .id(SharedString::from(format!("connection-{id}")))
                         .flex()
+                        .flex_none()
                         .items_center()
-                        .gap_2()
+                        .gap(px(8.))
                         .h(px(28.))
-                        .px_2()
-                        .rounded_md()
+                        .pl(px(10.))
+                        .pr(px(8.))
+                        .rounded(px(5.))
                         .cursor_pointer()
-                        .when(selected, |el| el.bg(theme.list_active))
-                        .when(!selected, |el| el.hover(|style| style.bg(theme.list_hover)))
-                        .child(Self::dot(self.status_color(&connection.id, cx)))
-                        .child(div().flex_1().truncate().text_sm().child(connection.name.clone()))
-                        .child(div().text_xs().text_color(theme.muted_foreground).child("RDP"))
+                        .when(selected, |el| el.bg(c.sel).text_color(c.strong))
+                        .when(!selected, |el| el.hover(|style| style.bg(c.sel2)))
+                        .child(dot(status))
+                        .child(div().flex_1().truncate().child(connection.name.clone()))
+                        .child(div().font_family(MONO).text_size(px(10.)).text_color(c.faint).child("RDP"))
                         .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                             if event.click_count() >= 2 {
                                 this.open(&id, window, cx);
                             } else {
                                 this.select(&id, window, cx);
                             }
-                        })),
+                        }))
+                        .context_menu(self.connection_menu(&connection.id, cx)),
                 );
             }
         }
+        let legend = |color: Hsla, label: &'static str| div().flex().items_center().gap(px(6.)).child(dot(color)).child(label);
         div()
             .w(px(SIDEBAR_WIDTH))
             .flex_none()
             .flex()
             .flex_col()
             .border_r_1()
-            .border_color(theme.border)
-            .bg(theme.title_bar)
+            .border_color(c.line)
+            .bg(c.panel)
+            .child(div().p(px(10.)).child(Input::new(&self.filter).cleanable(true).prefix(icon(IconName::Search, c.faint))))
             .child(list)
             .child(
                 div()
                     .flex()
+                    .flex_none()
                     .items_center()
-                    .gap_3()
+                    .gap(px(10.))
                     .px_3()
-                    .py_2()
+                    .py(px(9.))
                     .border_t_1()
-                    .border_color(theme.border)
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .child(div().flex().items_center().gap_1().child(Self::dot(CONNECTED)).child("Connected"))
-                    .child(div().flex().items_center().gap_1().child(Self::dot(CONNECTING)).child("Connecting"))
-                    .child(div().flex().items_center().gap_1().child(Self::dot(IDLE)).child("Idle")),
+                    .border_color(c.line)
+                    .text_size(px(12.))
+                    .text_color(c.mute)
+                    .child(legend(c.okdot, "Connected"))
+                    .child(legend(c.warndot, "Connecting"))
+                    .child(legend(c.idle, "Idle")),
             )
     }
 
     fn render_tabs(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
+        let c = theme::colors(cx);
+        let tab = |id: ElementId, active: bool| {
+            div()
+                .id(id)
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(8.))
+                .px(px(12.))
+                .border_r_1()
+                .border_color(c.line)
+                .relative()
+                .cursor_pointer()
+                .map(|el| {
+                    if active {
+                        el.bg(c.bg).text_color(c.strong).child(div().absolute().top_0().left_0().right_0().h(px(2.)).bg(c.accent))
+                    } else {
+                        el.text_color(c.mute).hover(|style| style.text_color(c.text))
+                    }
+                })
+        };
         let mut bar = div()
             .flex()
             .flex_none()
             .h(px(TAB_BAR_HEIGHT))
             .border_b_1()
-            .border_color(theme.border)
-            .bg(theme.title_bar)
-            .overflow_hidden();
-        for (index, tab) in self.tabs.iter().enumerate() {
-            let active = self.active_tab == Some(index);
-            let title = tab.view.read(cx).title.clone();
+            .border_color(c.line)
+            .bg(c.panel)
+            .overflow_hidden()
+            .child(
+                tab("tab-library".into(), self.active_tab.is_none())
+                    .child("Connections")
+                    .on_click(cx.listener(|this, _, window, cx| this.show_library(window, cx))),
+            );
+        for (index, session) in self.tabs.iter().enumerate() {
+            let view = session.view.read(cx);
+            let (status, note) = match &view.status {
+                Status::Connected => (c.okdot, None),
+                Status::Connecting => (c.warndot, Some(("connecting", c.warn))),
+                Status::Ended(_) => (c.idle, Some(("ended", c.mute))),
+            };
             bar = bar.child(
-                div()
-                    .id(("tab", index))
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .px_3()
-                    .border_r_1()
-                    .border_color(theme.border)
-                    .text_sm()
-                    .cursor_pointer()
-                    .when(active, |el| el.bg(theme.background))
-                    .when(!active, |el| el.text_color(theme.muted_foreground))
-                    .child(Self::dot(self.status_color(&tab.connection_id, cx)))
-                    .child(title)
+                tab(("tab", index).into(), self.active_tab == Some(index))
+                    .child(dot(status))
+                    .child(view.title.clone())
+                    .when_some(note, |el, (text, color)| el.child(div().text_size(px(11.)).text_color(color).child(text)))
                     .child(
-                        Button::new(("close-tab", index))
-                            .ghost()
-                            .xsmall()
-                            .label("×")
+                        div()
+                            .id(("close-tab", index))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .size(px(18.))
+                            .rounded(px(4.))
+                            .hover(|style| style.bg(c.sel))
+                            .child(icon(IconName::Close, c.faint).size(px(12.)))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 cx.stop_propagation();
                                 this.close_tab(index, window, cx);
@@ -822,40 +1093,368 @@ impl RdmApp {
         bar
     }
 
-    fn field(label: &'static str, state: &Entity<InputState>, cx: &App) -> Div {
+    /// The strip above a session: where you are connected, and the session's actions.
+    fn render_session_toolbar(&self, index: usize, cx: &mut Context<Self>) -> impl IntoElement {
+        let c = theme::colors(cx);
+        let tab = &self.tabs[index];
+        let view = tab.view.read(cx);
+        let id = tab.connection_id.clone();
+        let endpoint = self.connection(&id).map(|connection| connection.endpoint()).unwrap_or_default();
+        let size = view.remote_size();
+        let chip = |text: String| {
+            div().px(px(7.)).py(px(2.)).rounded(px(4.)).border_1().border_color(c.line2).text_size(px(11.)).text_color(c.text2).child(text)
+        };
+        let bar = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(8.))
+            .h(px(TOOLBAR_HEIGHT))
+            .px(px(10.))
+            .border_b_1()
+            .border_color(c.line)
+            .bg(c.panel2)
+            .child(div().flex_none().font_family(MONO).text_size(px(12.)).font_weight(FontWeight::MEDIUM).child(endpoint));
+        match &view.status {
+            Status::Connected => bar
+                .child(chip(format!("{} × {}", size.width, size.height)))
+                .child(div().flex_1())
+                .child(button("ctrl-alt-del", "Ctrl+Alt+Del", Kind::Plain, &c).h(px(26.)).on_click(cx.listener(
+                    move |this, _, window, cx| {
+                        if let Some(tab) = this.tabs.get(index) {
+                            tab.view.read(cx).send_ctrl_alt_del();
+                        }
+                        this.restore_focus(window, cx);
+                    },
+                )))
+                .child(
+                    button("disconnect", "Disconnect", Kind::Danger, &c)
+                        .h(px(26.))
+                        .on_click(cx.listener(move |this, _, window, cx| this.close_tab(index, window, cx))),
+                ),
+            Status::Connecting => bar
+                .child(div().flex_1().text_size(px(12.)).text_color(c.warn).child("Connecting…"))
+                .child(
+                    button("cancel-connect", "Cancel", Kind::Plain, &c)
+                        .h(px(26.))
+                        .on_click(cx.listener(move |this, _, window, cx| this.close_tab(index, window, cx))),
+                ),
+            Status::Ended(reason) => bar
+                .child(div().flex_1().truncate().text_size(px(12.)).text_color(c.danger).child(reason.clone()))
+                .child(
+                    button("sign-in-again", "Sign in again", Kind::Primary, &c)
+                        .h(px(26.))
+                        .on_click(cx.listener(move |this, _, window, cx| this.sign_in_again(&id, window, cx))),
+                )
+                .child(
+                    button("close-ended", "Close tab", Kind::Plain, &c)
+                        .h(px(26.))
+                        .on_click(cx.listener(move |this, _, window, cx| this.close_tab(index, window, cx))),
+                ),
+        }
+    }
+
+    /// The library: every connection in a table, with the selected one's details beside it.
+    fn render_library(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let c = theme::colors(cx);
+        let filter = self.filter_text(cx);
+        let needle = filter.trim().to_lowercase();
+        let mut rows: Vec<Connection> = self.library.connections.iter().filter(|x| matches_filter(x, &needle)).cloned().collect();
+        rows.sort_by_key(|x| (x.group.is_empty(), x.group.to_lowercase(), x.name.to_lowercase()));
+        let total = self.library.connections.len();
+        let summary = match (total, needle.is_empty()) {
+            (0, _) => "Nothing saved yet".to_owned(),
+            (1, true) => "1 connection".to_owned(),
+            (_, true) => format!("{total} connections"),
+            (_, false) => format!("{} of {total} match \"{}\"", rows.len(), filter.trim()),
+        };
+        const COLUMNS: [(&str, f32); 6] =
+            [("NAME", 0.19), ("ADDRESS", 0.25), ("USER", 0.15), ("GROUP", 0.13), ("LAST CONNECTED", 0.16), ("STATUS", 0.12)];
+        let cell = |column: usize| div().w(relative(COLUMNS[column].1)).flex_none().px(px(12.)).truncate();
+        let mut header = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .h(px(32.))
+            .bg(c.panel2)
+            .text_size(px(11.))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(c.mute);
+        for (column, (title, _)) in COLUMNS.iter().enumerate() {
+            header = header.child(cell(column).child(*title));
+        }
+        let mut table = div().id("library-rows").flex_1().min_h_0().overflow_y_scroll().flex().flex_col();
+        for connection in &rows {
+            let id = connection.id.clone();
+            let selected = self.selected.as_deref() == Some(connection.id.as_str());
+            let live = self.live(&connection.id, cx);
+            let (status_dot, status_text, status_label) = match live {
+                Live::Connected => (c.okdot, c.ok, "Connected"),
+                Live::Connecting => (c.warndot, c.warn, "Connecting"),
+                Live::Idle => (c.idle, c.mute, "Idle"),
+            };
+            let last = if live == Live::Idle { rdm_core::last_connected_label(connection.last_connected) } else { "Now".to_owned() };
+            table = table.child(
+                div()
+                    .id(SharedString::from(format!("row-{id}")))
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .h(px(34.))
+                    .border_t_1()
+                    .border_color(c.line)
+                    .cursor_pointer()
+                    .when(selected, |el| el.bg(c.sel2))
+                    .when(!selected, |el| el.hover(|style| style.bg(c.panel2)))
+                    .child(cell(0).font_weight(FontWeight::MEDIUM).text_color(c.strong).child(connection.name.clone()))
+                    .child(cell(1).font_family(MONO).text_size(px(12.)).child(connection.endpoint()))
+                    .child(cell(2).child(if connection.username.is_empty() { "—".to_owned() } else { connection.account() }))
+                    .child(cell(3).text_color(c.text2).child(if connection.group.is_empty() { "—".to_owned() } else { connection.group.clone() }))
+                    .child(cell(4).text_color(c.mute).child(last))
+                    .child(cell(5).flex().items_center().gap(px(6.)).text_color(status_text).child(dot(status_dot)).child(status_label))
+                    .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                        if event.click_count() >= 2 {
+                            this.open(&id, window, cx);
+                        } else {
+                            this.selected = Some(id.clone());
+                            cx.notify();
+                        }
+                    }))
+                    .context_menu(self.connection_menu(&connection.id, cx)),
+            );
+        }
+        if rows.is_empty() {
+            table = table.child(div().p(px(20.)).border_t_1().border_color(c.line).text_color(c.mute).child(if total == 0 {
+                "Choose New connection to add your first computer."
+            } else {
+                "No connection matches the filter."
+            }));
+        }
+        let selected = self.selected.as_deref().and_then(|id| self.library.get(id));
         div()
+            .size_full()
+            .flex()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .flex_none()
+                            .px(px(20.))
+                            .pt(px(16.))
+                            .pb(px(12.))
+                            .child(div().text_size(px(20.)).font_weight(FontWeight::SEMIBOLD).text_color(c.strong).child("All connections"))
+                            .child(div().mt(px(4.)).text_color(c.mute).child(summary)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .mx(px(20.))
+                            .mb(px(20.))
+                            .flex()
+                            .flex_col()
+                            .border_1()
+                            .border_color(c.line)
+                            .rounded(px(8.))
+                            .overflow_hidden()
+                            .child(header)
+                            .child(table),
+                    ),
+            )
+            .child(self.render_details(selected, cx))
+    }
+
+    fn render_details(&self, connection: Option<&Connection>, cx: &mut Context<Self>) -> impl IntoElement {
+        let c = theme::colors(cx);
+        let aside = div()
+            .w(px(DETAILS_WIDTH))
+            .flex_none()
             .flex()
             .flex_col()
-            .gap_1()
-            .child(div().text_xs().text_color(cx.theme().muted_foreground).child(label))
-            .child(Input::new(state))
+            .gap(px(14.))
+            .p(px(16.))
+            .bg(c.panel)
+            .border_l_1()
+            .border_color(c.line);
+        let Some(connection) = connection else {
+            return aside.child(div().text_color(c.mute).line_height(px(19.)).child(
+                "Select a connection to see its details. Double-click one to connect, or right-click for more.",
+            ));
+        };
+        let id = connection.id.clone();
+        let edit_id = connection.id.clone();
+        let open = self.tab_for(&connection.id).is_some();
+        let trusted = self.library.trusted_certificates.get(&connection.endpoint()).cloned();
+        let pair = |label: &'static str, value: String| {
+            div()
+                .w(relative(0.5))
+                .flex_none()
+                .pr(px(8.))
+                .child(div().text_size(px(11.)).text_color(c.mute).child(label))
+                .child(div().mt(px(2.)).truncate().child(value))
+        };
+        let grid = |a: Div, b: Div| div().flex().child(a).child(b);
+        aside
+            .child(
+                div()
+                    .child(div().text_size(px(16.)).font_weight(FontWeight::SEMIBOLD).text_color(c.strong).truncate().child(connection.name.clone()))
+                    .child(div().mt(px(4.)).font_family(MONO).text_size(px(12.)).truncate().child(connection.endpoint())),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap(px(8.))
+                    .child(
+                        button("details-connect", if open { "Switch to session" } else { "Connect" }, Kind::Primary, &c)
+                            .flex_1()
+                            .on_click(cx.listener(move |this, _, window, cx| this.open(&id, window, cx))),
+                    )
+                    .child(
+                        button("details-edit", "Edit", Kind::Plain, &c)
+                            .on_click(cx.listener(move |this, _, window, cx| this.edit(Some(&edit_id), window, cx))),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.))
+                    .pt(px(14.))
+                    .border_t_1()
+                    .border_color(c.line)
+                    .child(grid(pair("Protocol", "RDP".into()), pair("Security", "NLA (CredSSP)".into())))
+                    .child(grid(
+                        pair("User", if connection.username.is_empty() { "Asked on connect".into() } else { connection.account() }),
+                        pair("Group", if connection.group.is_empty() { "None".into() } else { connection.group.clone() }),
+                    ))
+                    .child(grid(
+                        pair("Display", if connection.resize_with_window { "Match window".into() } else { "Fixed size".into() }),
+                        pair("Last connected", rdm_core::last_connected_label(connection.last_connected)),
+                    )),
+            )
+            .child(
+                div()
+                    .pt(px(14.))
+                    .border_t_1()
+                    .border_color(c.line)
+                    .child(div().text_size(px(11.)).text_color(c.mute).child("Certificate"))
+                    .child(div().mt(px(2.)).child(if trusted.is_some() { "Trusted" } else { "Not trusted yet" }))
+                    .when_some(trusted, |el, fingerprint| {
+                        el.child(
+                            div()
+                                .mt(px(4.))
+                                .font_family(MONO)
+                                .text_size(px(11.))
+                                .line_height(px(16.))
+                                .text_color(c.mute)
+                                .child(format!("SHA-256 {fingerprint}")),
+                        )
+                    }),
+            )
+    }
+
+    fn render_palette(&self, palette: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let c = theme::colors(cx);
+        let items = self.current_palette_items(cx);
+        let mut list = div().flex().flex_col().p(px(6.)).gap(px(1.));
+        if items.is_empty() {
+            list = list.child(div().p_3().text_color(c.mute).child("Type a name, or a host to connect to."));
+        }
+        for (index, item) in items.into_iter().enumerate() {
+            let highlighted = index == palette.highlighted;
+            let action = item.action.clone();
+            list = list.child(
+                div()
+                    .id(("palette-item", index))
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .h(px(34.))
+                    .px_3()
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .when(highlighted, |el| el.bg(c.sel).text_color(c.strong))
+                    .when(!highlighted, |el| el.hover(|style| style.bg(c.sel2)))
+                    .child(div().flex_none().child(item.label))
+                    .child(div().flex_1().truncate().font_family(MONO).text_size(px(11.)).text_color(c.mute).child(item.detail))
+                    .on_click(cx.listener(move |this, _, window, cx| this.run_palette_action(action.clone(), window, cx))),
+            );
+        }
+        modal(
+            &c,
+            Some(96.),
+            card("palette", 620., &c)
+                .child(div().p(px(10.)).border_b_1().border_color(c.line).child(Input::new(&palette.query).prefix(icon(IconName::Search, c.faint))))
+                .child(list)
+                .child(
+                    div()
+                        .px_3()
+                        .py_2()
+                        .border_t_1()
+                        .border_color(c.line)
+                        .text_size(px(11.))
+                        .text_color(c.mute)
+                        .child("↑ ↓ to move · Enter to choose · Esc to close"),
+                ),
+        )
     }
 
     fn render_editor(&self, editor: &Editor, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
+        let c = theme::colors(cx);
         let existing = editor.id.clone();
-        div().size_full().flex().justify_center().pt_8().child(
-            div()
-                .w(px(460.))
-                .flex()
-                .flex_col()
-                .gap_3()
-                .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child(if existing.is_some() {
-                    "Edit connection"
-                } else {
-                    "New connection"
-                }))
-                .child(Self::field("Name", &editor.name, cx))
+        let mut nav = div().w(px(170.)).flex_none().flex().flex_col().gap(px(2.)).p(px(8.)).border_r_1().border_color(c.line);
+        for (id, label, section) in [("section-general", "General", Section::General), ("section-display", "Display", Section::Display)] {
+            let selected = editor.section == section;
+            nav = nav.child(
+                div()
+                    .id(id)
+                    .flex()
+                    .items_center()
+                    .h(px(30.))
+                    .px(px(10.))
+                    .rounded(px(5.))
+                    .cursor_pointer()
+                    .when(selected, |el| el.bg(c.sel).text_color(c.strong).font_weight(FontWeight::MEDIUM))
+                    .when(!selected, |el| el.text_color(c.text2).hover(|style| style.bg(c.sel2)))
+                    .child(label)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(editor) = this.editor.as_mut() {
+                            editor.section = section;
+                        }
+                        cx.notify();
+                    })),
+            );
+        }
+        let body = div().flex_1().min_w_0().flex().flex_col().gap(px(14.)).px(px(22.)).py(px(18.));
+        let body = match editor.section {
+            Section::General => body
+                .child(field("Name", &editor.name, &c))
                 .child(
                     div()
                         .flex()
-                        .gap_3()
-                        .child(Self::field("Host name or IP address", &editor.host, cx).flex_1())
-                        .child(Self::field("Port", &editor.port, cx).w(px(90.))),
+                        .gap(px(12.))
+                        .child(field("Host name or IP address", &editor.host, &c).flex_1())
+                        .child(field("Port", &editor.port, &c).w(px(90.))),
                 )
-                .child(Self::field("Group", &editor.group, cx))
-                .child(Self::field("User name", &editor.account, cx))
-                .child(Self::field("Password (saved in the OS keychain)", &editor.password, cx))
+                .child(field("Group", &editor.group, &c))
+                .child(heading("SIGN-IN", &c).mt(px(6.)))
+                .child(
+                    div()
+                        .flex()
+                        .gap(px(12.))
+                        .child(field("User name", &editor.user, &c).flex_1())
+                        .child(field("Domain", &editor.domain, &c).flex_1()),
+                )
+                .child(field("Password", &editor.password, &c))
+                .child(div().text_size(px(12.)).text_color(c.mute).line_height(px(17.)).child(
+                    "Saved in the OS keychain: Keychain on macOS, Credential Manager on Windows, Secret Service on Linux.",
+                )),
+            Section::Display => body
+                .child(heading("SIZE", &c))
                 .child(
                     Checkbox::new("resize-with-window")
                         .label("Resize the remote desktop when the window changes size")
@@ -867,38 +1466,55 @@ impl RdmApp {
                             cx.notify();
                         })),
                 )
-                .child(div().text_xs().text_color(theme.muted_foreground).child(
+                .child(div().text_size(px(12.)).text_color(c.mute).line_height(px(17.)).child(
                     "When off, the desktop keeps the size it had when you connected and is scaled to fit the window.",
-                ))
-                .when_some(editor.error.clone(), |el, error| el.child(div().text_sm().text_color(theme.danger).child(error)))
+                )),
+        };
+        modal(
+            &c,
+            None,
+            card("editor", 740., &c)
+                .h(px(540.))
+                .child(
+                    div()
+                        .flex_none()
+                        .px(px(18.))
+                        .py(px(14.))
+                        .border_b_1()
+                        .border_color(c.line)
+                        .text_size(px(15.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(c.strong)
+                        .child(if existing.is_some() { "Edit connection" } else { "New connection" }),
+                )
+                .child(div().flex_1().min_h_0().flex().child(nav).child(body))
                 .child(
                     div()
                         .flex()
+                        .flex_none()
                         .items_center()
-                        .gap_2()
-                        .pt_2()
+                        .gap(px(10.))
+                        .px(px(18.))
+                        .py(px(12.))
+                        .border_t_1()
+                        .border_color(c.line)
                         .when_some(existing, |el, id| {
                             el.child(
-                                Button::new("delete")
-                                    .danger()
-                                    .label("Delete")
-                                    .on_click(cx.listener(move |this, _, window, cx| this.delete(&id, window, cx))),
+                                button("editor-delete", "Delete", Kind::Danger, &c)
+                                    .on_click(cx.listener(move |this, _, window, cx| this.ask_delete(&id, window, cx))),
                             )
                         })
-                        .child(div().flex_1())
-                        .child(Button::new("cancel").label("Cancel").on_click(cx.listener(|this, _, _, cx| {
-                            this.editor = None;
-                            cx.notify();
-                        })))
+                        .child(div().flex_1().min_w_0().truncate().text_size(px(12.)).text_color(c.danger).children(editor.error.clone()))
                         .child(
-                            Button::new("save")
-                                .label("Save")
+                            button("editor-cancel", "Cancel", Kind::Plain, &c)
+                                .on_click(cx.listener(|this, _, window, cx| this.close_dialogs(window, cx))),
+                        )
+                        .child(
+                            button("editor-save", "Save", Kind::Plain, &c)
                                 .on_click(cx.listener(|this, _, window, cx| this.save_editor(false, window, cx))),
                         )
                         .child(
-                            Button::new("save-connect")
-                                .primary()
-                                .label("Save and connect")
+                            button("editor-save-connect", "Save and connect", Kind::Primary, &c)
                                 .on_click(cx.listener(|this, _, window, cx| this.save_editor(true, window, cx))),
                         ),
                 ),
@@ -906,113 +1522,126 @@ impl RdmApp {
     }
 
     fn render_sign_in(&self, sign_in: &SignIn, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
+        let c = theme::colors(cx);
         let connection = self.connection(&sign_in.connection_id);
-        let name = connection.map(|c| c.name.clone()).unwrap_or_default();
-        let endpoint = connection.map(|c| c.endpoint()).unwrap_or_default();
-        div().size_full().flex().justify_center().pt_8().child(
-            div()
-                .w(px(380.))
-                .flex()
-                .flex_col()
-                .gap_3()
-                .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child(format!("Sign in to {name}")))
-                .child(div().text_sm().text_color(theme.muted_foreground).child(endpoint))
-                .child(Self::field("User name", &sign_in.account, cx))
-                .child(Self::field("Password", &sign_in.password, cx))
+        let name = connection.map(|x| x.name.clone()).unwrap_or_default();
+        let endpoint = connection.map(|x| x.endpoint()).unwrap_or_default();
+        modal(
+            &c,
+            None,
+            card("sign-in", 420., &c)
                 .child(
-                    Checkbox::new("save-password")
-                        .label("Save in the OS keychain for this connection")
-                        .checked(sign_in.save)
-                        .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                            if let Some(sign_in) = this.sign_in.as_mut() {
-                                sign_in.save = *checked;
-                            }
-                            cx.notify();
-                        })),
+                    div()
+                        .px(px(18.))
+                        .py(px(14.))
+                        .border_b_1()
+                        .border_color(c.line)
+                        .child(div().text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).text_color(c.strong).child(format!("Sign in to {name}")))
+                        .child(div().mt(px(4.)).font_family(MONO).text_size(px(12.)).text_color(c.mute).child(endpoint)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(14.))
+                        .px(px(18.))
+                        .py(px(16.))
+                        .child(field("User name", &sign_in.account, &c))
+                        .child(field("Password", &sign_in.password, &c))
+                        .child(
+                            Checkbox::new("save-password")
+                                .label("Save in the OS keychain for this connection")
+                                .checked(sign_in.save)
+                                .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                    if let Some(sign_in) = this.sign_in.as_mut() {
+                                        sign_in.save = *checked;
+                                    }
+                                    cx.notify();
+                                })),
+                        ),
                 )
                 .child(
                     div()
                         .flex()
                         .justify_end()
-                        .gap_2()
-                        .pt_2()
-                        .child(Button::new("cancel-sign-in").label("Cancel").on_click(cx.listener(|this, _, _, cx| {
-                            this.sign_in = None;
-                            cx.notify();
-                        })))
+                        .gap(px(10.))
+                        .px(px(18.))
+                        .py(px(12.))
+                        .border_t_1()
+                        .border_color(c.line)
                         .child(
-                            Button::new("connect")
-                                .primary()
-                                .label("Connect")
+                            button("sign-in-cancel", "Cancel", Kind::Plain, &c)
+                                .on_click(cx.listener(|this, _, window, cx| this.close_dialogs(window, cx))),
+                        )
+                        .child(
+                            button("sign-in-connect", "Connect", Kind::Primary, &c)
                                 .on_click(cx.listener(|this, _, window, cx| this.submit_sign_in(window, cx))),
                         ),
                 ),
         )
     }
 
-    fn render_details(&self, connection: &Connection, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        let id = connection.id.clone();
-        let edit_id = connection.id.clone();
-        let trusted = self.library.trusted_certificates.get(&connection.endpoint()).cloned();
-        let row = |label: &'static str, value: String| {
-            div()
-                .flex()
-                .gap_3()
-                .text_sm()
-                .child(div().w(px(110.)).flex_none().text_color(theme.muted_foreground).child(label))
-                .child(div().flex_1().child(value))
-        };
-        div().size_full().flex().justify_center().pt_8().child(
-            div()
-                .w(px(460.))
-                .flex()
-                .flex_col()
-                .gap_3()
-                .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child(connection.name.clone()))
-                .child(row("Address", connection.endpoint()))
-                .child(row("Protocol", "RDP".into()))
-                .child(row("Group", if connection.group.is_empty() { "Ungrouped".into() } else { connection.group.clone() }))
-                .child(row(
-                    "User",
-                    if connection.username.is_empty() { "Asked when connecting".into() } else { connection.account() },
-                ))
-                .child(row("Certificate", trusted.unwrap_or_else(|| "Not trusted yet".into())))
+    fn render_confirm_delete(&self, connection_id: &str, cx: &mut Context<Self>) -> impl IntoElement {
+        let c = theme::colors(cx);
+        let name = self.library.get(connection_id).map(|x| x.name.clone()).unwrap_or_default();
+        let open = self.tab_for(connection_id).is_some();
+        let id = connection_id.to_owned();
+        modal(
+            &c,
+            None,
+            card("confirm-delete", 420., &c)
                 .child(
                     div()
                         .flex()
-                        .gap_2()
-                        .pt_2()
+                        .flex_col()
+                        .gap(px(8.))
+                        .px(px(18.))
+                        .py(px(16.))
+                        .child(div().text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).text_color(c.strong).child(format!("Delete {name}?")))
+                        .child(div().text_color(c.text2).line_height(px(19.)).child(if open {
+                            "This closes its open session and removes the connection and its saved password. You can't undo this."
+                        } else {
+                            "This removes the connection and its saved password. You can't undo this."
+                        })),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .justify_end()
+                        .gap(px(10.))
+                        .px(px(18.))
+                        .py(px(12.))
+                        .border_t_1()
+                        .border_color(c.line)
                         .child(
-                            Button::new("connect-selected")
-                                .primary()
-                                .label("Connect")
-                                .on_click(cx.listener(move |this, _, window, cx| this.open(&id, window, cx))),
+                            button("delete-cancel", "Cancel", Kind::Plain, &c)
+                                .on_click(cx.listener(|this, _, window, cx| this.close_dialogs(window, cx))),
                         )
                         .child(
-                            Button::new("edit-selected")
-                                .label("Edit")
-                                .on_click(cx.listener(move |this, _, window, cx| this.edit(Some(&edit_id), window, cx))),
+                            button("delete-confirm", "Delete", Kind::Danger, &c)
+                                .on_click(cx.listener(move |this, _, window, cx| this.delete(&id, window, cx))),
                         ),
                 ),
         )
     }
 
     fn render_status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
+        let c = theme::colors(cx);
         let text = match self.active_tab.map(|i| &self.tabs[i]) {
             Some(tab) => {
                 let view = tab.view.read(cx);
-                let endpoint = self.connection(&tab.connection_id).map(|c| c.endpoint()).unwrap_or_default();
-                let size = view.remote_size();
+                let endpoint = self.connection(&tab.connection_id).map(|x| x.endpoint()).unwrap_or_default();
                 match &view.status {
                     Status::Connecting => format!("Connecting to {endpoint}"),
-                    Status::Connected => format!("Connected to {endpoint} · {} × {}", size.width, size.height),
-                    Status::Ended(reason) => format!("{endpoint} · {reason}"),
+                    Status::Connected => format!("Connected to {endpoint}"),
+                    Status::Ended(_) => format!("Not connected to {endpoint}"),
                 }
             }
-            None => format!("{} connections", self.library.connections.len()),
+            None => match self.tabs.len() {
+                0 => "No open sessions".to_owned(),
+                1 => "1 open session".to_owned(),
+                count => format!("{count} open sessions"),
+            },
         };
         div()
             .flex()
@@ -1021,10 +1650,10 @@ impl RdmApp {
             .h(px(STATUS_BAR_HEIGHT))
             .px_3()
             .border_t_1()
-            .border_color(theme.border)
-            .bg(theme.title_bar)
-            .text_xs()
-            .text_color(theme.muted_foreground)
+            .border_color(c.line)
+            .bg(c.panel)
+            .text_size(px(12.))
+            .text_color(c.mute)
             .child(div().truncate().child(text))
     }
 }
@@ -1036,33 +1665,12 @@ impl Render for RdmApp {
         if window.focused(cx).is_none() {
             window.focus(&self.focus, cx);
         }
-        let theme = cx.theme();
-        let (background, foreground, muted_foreground, danger) =
-            (theme.background, theme.foreground, theme.muted_foreground, theme.danger);
-        let ended_tab = self
-            .active_tab
-            .filter(|_| self.editor.is_none() && self.sign_in.is_none())
-            .filter(|&index| matches!(self.tabs[index].view.read(cx).status, Status::Ended(_)));
-        let content = div().flex_1().min_h_0().map(|el| {
-            if let Some(editor) = &self.editor {
-                el.child(self.render_editor(editor, cx))
-            } else if let Some(sign_in) = &self.sign_in {
-                el.child(self.render_sign_in(sign_in, cx))
-            } else if let Some(index) = self.active_tab {
-                el.child(self.tabs[index].view.clone())
-            } else if let Some(connection) = self.selected.as_deref().and_then(|id| self.library.get(id)) {
-                el.child(self.render_details(connection, cx))
-            } else {
-                el.child(
-                    div()
-                        .size_full()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_color(muted_foreground)
-                        .child("Select a connection, or double-click one to connect."),
-                )
-            }
+        let c = theme::colors(cx);
+        let main = div().flex_1().min_h_0().min_w_0().flex().flex_col().child(self.render_tabs(cx)).map(|el| match self.active_tab {
+            Some(index) => el
+                .child(self.render_session_toolbar(index, cx))
+                .child(div().flex_1().min_h_0().child(self.tabs[index].view.clone())),
+            None => el.child(div().flex_1().min_h_0().child(self.render_library(cx))),
         });
         div()
             .id("root")
@@ -1071,36 +1679,76 @@ impl Render for RdmApp {
             .size_full()
             .flex()
             .flex_col()
-            .bg(background)
-            .text_color(foreground)
+            .bg(c.bg)
+            .text_color(c.text)
+            .font_family(SANS)
+            .text_size(px(13.))
             .on_action(cx.listener(|this, _: &QuickConnect, window, cx| {
-                if this.palette.is_some() { this.close_palette(window, cx) } else { this.open_palette(window, cx) }
+                if this.palette.is_some() { this.close_dialogs(window, cx) } else { this.open_palette(window, cx) }
+            }))
+            // Seen before the focused control gets the key, so Esc closes a dialog even
+            // from inside a text field.
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if !this.has_dialog() {
+                    return;
+                }
+                match event.keystroke.key.as_str() {
+                    "escape" => this.close_dialogs(window, cx),
+                    "down" if this.palette.is_some() => this.move_highlight(true, cx),
+                    "up" if this.palette.is_some() => this.move_highlight(false, cx),
+                    _ => return,
+                }
+                cx.stop_propagation();
             }))
             .child(self.render_header(cx))
             .when_some(self.notice.clone(), |el, notice| {
-                el.child(div().flex_none().px_3().py_2().text_sm().text_color(danger).child(notice))
+                el.child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .gap_3()
+                        .px_3()
+                        .py_2()
+                        .border_b_1()
+                        .border_color(c.dangerline)
+                        .bg(c.panel2)
+                        .text_color(c.danger)
+                        .child(div().flex_1().child(notice))
+                        .child(button("dismiss-notice", "Dismiss", Kind::Plain, &c).h(px(24.)).on_click(cx.listener(|this, _, _, cx| {
+                            this.notice = None;
+                            cx.notify();
+                        }))),
+                )
             })
             .child(
-                div().flex_1().min_h_0().flex().child(self.render_sidebar(cx)).child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .when(!self.tabs.is_empty(), |el| el.child(self.render_tabs(cx)))
-                        .child(content)
-                        .when_some(ended_tab, |el, index| el.child(self.render_ended_actions(index, cx)))
-                        .child(self.render_status_bar(cx)),
-                ),
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .child(self.render_sidebar(cx))
+                    .child(div().flex_1().min_w_0().flex().flex_col().child(main).child(self.render_status_bar(cx))),
             )
-            .when_some(self.palette.as_ref(), |el, palette| el.child(self.render_palette(palette, cx)))
+            .map(|el| {
+                if let Some(palette) = &self.palette {
+                    el.child(self.render_palette(palette, cx))
+                } else if let Some(id) = &self.confirm_delete {
+                    el.child(self.render_confirm_delete(id, cx))
+                } else if let Some(editor) = &self.editor {
+                    el.child(self.render_editor(editor, cx))
+                } else if let Some(sign_in) = &self.sign_in {
+                    el.child(self.render_sign_in(sign_in, cx))
+                } else {
+                    el
+                }
+            })
     }
 }
 
 #[cfg(test)]
 mod tests {
     // Not `super::*`: that would also import GPUI's own `test` attribute macro.
-    use super::{PaletteAction, palette_items, parse_endpoint};
+    use super::{PaletteAction, group_views, palette_items, parse_endpoint};
     use rdm_core::{Connection, Library};
 
     fn library() -> Library {
@@ -1138,5 +1786,23 @@ mod tests {
         assert_eq!(items[3].action, PaletteAction::New("SQL".into()));
         // Matching by host, not name.
         assert_eq!(palette_items(&library(), "10.1.1")[0].label, "stg-sql");
+    }
+
+    #[test]
+    fn sidebar_groups_hide_non_matches_and_open_collapsed_groups_while_filtering() {
+        let mut library = library();
+        library.collapsed_groups.insert("Production".into());
+        let all = group_views(&library, "");
+        let titles: Vec<_> = all.iter().map(|g| (g.title.as_str(), g.expanded)).collect();
+        assert_eq!(titles, [("Production", false), ("Staging", true), ("Ungrouped", true)]);
+
+        // "corp" is in two hosts; the collapsed group opens so its match is visible.
+        let filtered = group_views(&library, " CORP ");
+        let titles: Vec<_> = filtered.iter().map(|g| (g.title.as_str(), g.expanded, g.connections.len())).collect();
+        assert_eq!(titles, [("Production", true, 1), ("Ungrouped", true, 1)]);
+
+        // A group name matches every connection in it.
+        assert_eq!(group_views(&library, "staging")[0].connections[0].name, "stg-sql");
+        assert!(group_views(&library, "nothing-like-this").is_empty());
     }
 }

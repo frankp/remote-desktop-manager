@@ -212,6 +212,16 @@ impl SessionView {
         self.session.input(InputEvent::MouseButton { button, pressed });
     }
 
+    /// Sends the secure attention sequence, which the local OS would otherwise intercept.
+    pub fn send_ctrl_alt_del(&self) {
+        const DELETE: u16 = 0xE053;
+        for pressed in [true, false] {
+            for scancode in [keymap::LEFT_CONTROL, keymap::LEFT_ALT, DELETE] {
+                self.session.input(InputEvent::Key { scancode, pressed });
+            }
+        }
+    }
+
     pub fn set_follow_window(&mut self, follow: bool) {
         self.follow_window = follow;
         // Forget the last request so turning this back on resizes straight away.

@@ -25,6 +25,9 @@ pub struct Connection {
     /// When false, the desktop keeps the size it had at connect time and is scaled to fit.
     #[serde(default = "yes")]
     pub resize_with_window: bool,
+    /// Unix time (seconds) of the last connection attempt.
+    #[serde(default)]
+    pub last_connected: Option<i64>,
 }
 
 fn yes() -> bool {
@@ -42,6 +45,7 @@ impl Connection {
             domain: None,
             group: String::new(),
             resize_with_window: true,
+            last_connected: None,
         }
     }
 
@@ -73,6 +77,33 @@ impl Connection {
     }
 }
 
+/// "Today", "Yesterday" or a date such as "3 Dec 2026", in the time zone of `now`.
+pub fn describe_last_connected<Tz: chrono::TimeZone>(timestamp: Option<i64>, now: &chrono::DateTime<Tz>) -> String {
+    use chrono::Datelike as _;
+    let Some(then) = timestamp.and_then(|t| chrono::DateTime::from_timestamp(t, 0)) else {
+        return "Never".to_owned();
+    };
+    let then = then.with_timezone(&now.timezone()).date_naive();
+    match (now.date_naive() - then).num_days() {
+        0 => "Today".to_owned(),
+        1 => "Yesterday".to_owned(),
+        _ => {
+            const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+            format!("{} {} {}", then.day(), MONTHS[then.month0() as usize], then.year())
+        }
+    }
+}
+
+/// [`describe_last_connected`] against this computer's clock and time zone.
+pub fn last_connected_label(timestamp: Option<i64>) -> String {
+    describe_last_connected(timestamp, &chrono::Local::now())
+}
+
+/// The current time as stored in [`Connection::last_connected`].
+pub fn now_timestamp() -> i64 {
+    chrono::Utc::now().timestamp()
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ThemeChoice {
@@ -92,6 +123,9 @@ pub struct Library {
     /// Endpoint (`host:port`) to the SHA-256 fingerprint the user chose to trust.
     #[serde(default)]
     pub trusted_certificates: BTreeMap<String, String>,
+    /// Groups shown collapsed in the sidebar.
+    #[serde(default)]
+    pub collapsed_groups: std::collections::BTreeSet<String>,
 }
 
 impl Library {
@@ -195,6 +229,19 @@ mod tests {
         let library = Library::load(&path).unwrap();
         assert!(library.connections[0].resize_with_window);
         assert_eq!(library.theme, ThemeChoice::System);
+    }
+
+    #[test]
+    fn last_connected_reads_as_today_yesterday_or_a_date() {
+        use chrono::TimeZone as _;
+        // 14 Dec 2026 09:00 in UTC+10; "then" values are chosen around local midnight.
+        let zone = chrono::FixedOffset::east_opt(10 * 3600).unwrap();
+        let now = zone.with_ymd_and_hms(2026, 12, 14, 9, 0, 0).unwrap();
+        let at = |d, h| Some(zone.with_ymd_and_hms(2026, 12, d, h, 0, 0).unwrap().timestamp());
+        assert_eq!(describe_last_connected(None, &now), "Never");
+        assert_eq!(describe_last_connected(at(14, 1), &now), "Today");
+        assert_eq!(describe_last_connected(at(13, 23), &now), "Yesterday");
+        assert_eq!(describe_last_connected(at(3, 12), &now), "3 Dec 2026");
     }
 
     #[test]

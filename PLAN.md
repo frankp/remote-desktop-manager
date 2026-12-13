@@ -45,6 +45,8 @@ crates/
 - The desktop is requested in device pixels with the display's scale factor, so it is sharp on HiDPI screens.
 - Quick-connect palette (Cmd/Ctrl+K) done.
 - Resize-with-window is written but unproven: the xrdp test server opens the display control channel and then ignores resize requests, so the re-activation path has never run. Needs a Windows host.
+- Window now follows the mockups: app-drawn title bar, bundled Inter and JetBrains Mono (OFL), sidebar with filter and collapsible groups, library table with details, new/edit/sign-in/delete as dialogs, right-click menu. Not built from the mockups yet: favourites, environment colour tags, group settings, import, and the Local resources and Gateway sections of the edit dialog.
+- `RDM_TEST_VIEW` (debug builds) opens a screen at launch for screenshots, for example `edit:<name>`, `delete:<name>`, `filter:<text>`.
 
 Test server: `./test/xrdp/run.sh` (localhost:3390, user `rdm`, password `rdm`).
 Run the app: `cargo run -p rdm-app`.

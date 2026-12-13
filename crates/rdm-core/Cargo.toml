@@ -10,6 +10,7 @@ serde_json = "1"
 uuid = { version = "1", features = ["v4"] }
 dirs = "6"
 keyring = "4"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 
 [dev-dependencies]
 tempfile = "3"
