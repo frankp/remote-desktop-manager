@@ -154,6 +154,7 @@ struct Tab {
 enum Section {
     General,
     Display,
+    Local,
 }
 
 /// The new/edit connection dialog. `id` is `None` for a new connection.
@@ -168,6 +169,7 @@ struct Editor {
     domain: Entity<InputState>,
     password: Entity<InputState>,
     resize_with_window: bool,
+    share_clipboard: bool,
     error: Option<String>,
 }
 
@@ -368,9 +370,9 @@ impl RdmApp {
                 ("library", _) => self.show_library(window, cx),
                 ("filter", _) => self.filter.update(cx, |state, cx| state.set_value(argument.to_owned(), window, cx)),
                 ("collapse", _) => self.toggle_group(argument, cx),
-                ("display", _) => {
+                ("display" | "local", _) => {
                     if let Some(editor) = self.editor.as_mut() {
-                        editor.section = Section::Display;
+                        editor.section = if verb == "display" { Section::Display } else { Section::Local };
                     }
                 }
                 ("select", Some(id)) => self.select(&id, window, cx),
@@ -629,12 +631,14 @@ impl RdmApp {
             width,
             height,
             scale_percent: (scale * 100.).round() as u32,
+            clipboard: connection.share_clipboard,
         };
         let handle = rdm_rdp::connect(runtime().handle(), params);
         let trusted = self.library.trusted_certificates.get(&connection.endpoint()).cloned();
         let title: SharedString = connection.name.clone().into();
         let follow_window = connection.resize_with_window;
-        let view = cx.new(|cx| SessionView::new(title, handle, trusted, follow_window, window, cx));
+        let share_clipboard = connection.share_clipboard;
+        let view = cx.new(|cx| SessionView::new(title, handle, trusted, follow_window, share_clipboard, window, cx));
         cx.observe(&view, |_, _, cx| cx.notify()).detach();
         let endpoint = connection.endpoint();
         cx.subscribe(&view, move |this, _, event: &CertificateTrusted, cx| {
@@ -694,6 +698,7 @@ impl RdmApp {
             domain: input(window, cx, c.domain.as_deref().unwrap_or_default(), "Optional", false),
             password: input(window, cx, "", "Leave empty to keep the saved password", true),
             resize_with_window: c.resize_with_window,
+            share_clipboard: c.share_clipboard,
             error: None,
         };
         for state in [&editor.name, &editor.host, &editor.port, &editor.group, &editor.user, &editor.domain, &editor.password] {
@@ -748,6 +753,7 @@ impl RdmApp {
             connection.domain = Some(domain);
         }
         connection.resize_with_window = editor.resize_with_window;
+        connection.share_clipboard = editor.share_clipboard;
         let password = editor.password.read(cx).value().to_string();
         if !password.is_empty() {
             if let Err(error) = secrets::set_password(&connection.id, &password) {
@@ -1353,7 +1359,8 @@ impl RdmApp {
                     .child(grid(
                         pair("Display", if connection.resize_with_window { "Match window".into() } else { "Fixed size".into() }),
                         pair("Last connected", rdm_core::last_connected_label(connection.last_connected)),
-                    )),
+                    ))
+                    .child(grid(pair("Clipboard", if connection.share_clipboard { "Text".into() } else { "Not shared".into() }), div())),
             )
             .child(
                 div()
@@ -1426,7 +1433,11 @@ impl RdmApp {
         let c = theme::colors(cx);
         let existing = editor.id.clone();
         let mut nav = div().w(px(170.)).flex_none().flex().flex_col().gap(px(2.)).p(px(8.)).border_r_1().border_color(c.line);
-        for (id, label, section) in [("section-general", "General", Section::General), ("section-display", "Display", Section::Display)] {
+        for (id, label, section) in [
+            ("section-general", "General", Section::General),
+            ("section-display", "Display", Section::Display),
+            ("section-local", "Local resources", Section::Local),
+        ] {
             let selected = editor.section == section;
             nav = nav.child(
                 div()
@@ -1487,6 +1498,22 @@ impl RdmApp {
                 )
                 .child(div().text_size(px(12.)).text_color(c.mute).line_height(px(17.)).child(
                     "When off, the desktop keeps the size it had when you connected and is scaled to fit the window.",
+                )),
+            Section::Local => body
+                .child(heading("SHARED WITH THE REMOTE COMPUTER", &c))
+                .child(
+                    Checkbox::new("share-clipboard")
+                        .label("Clipboard text")
+                        .checked(editor.share_clipboard)
+                        .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                            if let Some(editor) = this.editor.as_mut() {
+                                editor.share_clipboard = *checked;
+                            }
+                            cx.notify();
+                        })),
+                )
+                .child(div().text_size(px(12.)).text_color(c.mute).line_height(px(17.)).child(
+                    "Text you copy on either computer can be pasted on the other. Takes effect the next time you connect.",
                 )),
         };
         modal(

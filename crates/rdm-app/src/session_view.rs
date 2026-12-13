@@ -41,8 +41,14 @@ pub struct SessionView {
     painted: Rc<Cell<Bounds<Pixels>>>,
     modifiers: Modifiers,
     /// The platform key (Cmd / Win) is only sent once another key is pressed with it,
-    /// so local shortcuts such as Cmd+K never reach the remote computer.
-    platform_sent: bool,
+    /// so local shortcuts such as Cmd+K never reach the remote computer. Holds the key
+    /// sent in its place, if any.
+    platform_sent: Option<u16>,
+    /// Whether clipboard text is shared with the remote computer.
+    share_clipboard: bool,
+    /// The clipboard text last exchanged, so a change is offered once and not echoed back.
+    last_clipboard: Option<String>,
+    has_focus: bool,
     /// Size of the view in device pixels, as last painted.
     view_pixels: Rc<Cell<(u32, u32, f32)>>,
     /// The view size seen on the previous resize tick, to wait until the window settles.
@@ -56,12 +62,18 @@ pub struct SessionView {
     trusted_fingerprint: Option<String>,
 }
 
+/// Debug builds only: stands in for the OS clipboard, so automated runs leave the real one alone.
+fn test_clipboard() -> Option<String> {
+    if cfg!(debug_assertions) { std::env::var("RDM_TEST_CLIPBOARD").ok() } else { None }
+}
+
 impl SessionView {
     pub fn new(
         title: SharedString,
         session: SessionHandle,
         trusted_fingerprint: Option<String>,
         follow_window: bool,
+        share_clipboard: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -70,7 +82,17 @@ impl SessionView {
         window.focus(&focus, cx);
 
         // Losing focus means key-up events go elsewhere, so let go of everything now.
-        cx.on_blur(&focus, window, |this, _, _| this.release_input()).detach();
+        cx.on_blur(&focus, window, |this, _, _| {
+            this.has_focus = false;
+            this.release_input();
+        })
+        .detach();
+        // Coming back to the session is when text copied elsewhere is most likely to be pasted.
+        cx.on_focus(&focus, window, |this, _, cx| {
+            this.has_focus = true;
+            this.sync_clipboard(cx);
+        })
+        .detach();
 
         let events = session.events.clone();
         cx.spawn(async move |this, cx| {
@@ -96,9 +118,16 @@ impl SessionView {
 
         // Follow the window: once its size has been stable for a moment, ask for a matching desktop.
         cx.spawn(async move |this, cx| {
-            loop {
+            for tick in 0u64.. {
                 cx.background_executor().timer(Duration::from_millis(300)).await;
-                if this.update(cx, |this, _| this.follow_view_size()).is_err() {
+                let alive = this.update(cx, |this, cx| {
+                    this.follow_view_size();
+                    // Also notice text copied in another app while the session kept focus.
+                    if tick % 3 == 0 && this.has_focus {
+                        this.sync_clipboard(cx);
+                    }
+                });
+                if alive.is_err() {
                     break;
                 }
             }
@@ -115,7 +144,10 @@ impl SessionView {
             remote_size: size(0, 0),
             painted: Rc::new(Cell::new(Bounds::default())),
             modifiers: Modifiers::default(),
-            platform_sent: false,
+            platform_sent: None,
+            share_clipboard,
+            last_clipboard: None,
+            has_focus: true,
             view_pixels: Rc::new(Cell::new((0, 0, 1.))),
             settling: (0, 0),
             requested: (0, 0),
@@ -152,6 +184,14 @@ impl SessionView {
             }
             SessionEvent::Disconnected { reason } => self.status = Status::Ended(reason),
             SessionEvent::Failed { error } => self.status = Status::Ended(error),
+            SessionEvent::RemoteClipboard { text } => {
+                if test_clipboard().is_some() {
+                    tracing::info!(text, "remote clipboard (test mode, not written to the OS clipboard)");
+                } else if self.share_clipboard {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+                    self.last_clipboard = Some(text);
+                }
+            }
         }
         cx.notify();
     }
@@ -250,16 +290,34 @@ impl SessionView {
         }
     }
 
+    /// Offers this computer's clipboard text to the remote computer when it has changed.
+    fn sync_clipboard(&mut self, cx: &mut Context<Self>) {
+        if !self.share_clipboard || matches!(self.status, Status::Ended(_)) {
+            return;
+        }
+        let Some(text) = test_clipboard().or_else(|| cx.read_from_clipboard().and_then(|item| item.text())) else {
+            return;
+        };
+        if self.last_clipboard.as_deref() != Some(text.as_str()) {
+            self.last_clipboard = Some(text.clone());
+            self.session.send(SessionCommand::LocalClipboard(text));
+        }
+    }
+
     fn release_input(&mut self) {
         self.session.send(SessionCommand::ReleaseInput);
         self.modifiers = Modifiers::default();
-        self.platform_sent = false;
+        self.platform_sent = None;
     }
 
     fn key(&mut self, keystroke: &Keystroke, pressed: bool) {
-        if pressed && self.modifiers.platform && !self.platform_sent {
-            self.session.input(InputEvent::Key { scancode: keymap::LEFT_META, pressed: true });
-            self.platform_sent = true;
+        if pressed && self.modifiers.platform && self.platform_sent.is_none() {
+            let scancode = keymap::platform_combo_scancode();
+            // Already held for real: nothing to press, and nothing to release later.
+            if !(scancode == keymap::LEFT_CONTROL && self.modifiers.control) {
+                self.session.input(InputEvent::Key { scancode, pressed: true });
+            }
+            self.platform_sent = Some(scancode);
         }
         if let Some(scancode) = keymap::scancode(&keystroke.key) {
             self.session.input(InputEvent::Key { scancode, pressed });
@@ -283,12 +341,15 @@ impl SessionView {
             }
         }
         if before.platform && !now.platform {
-            // Released on its own: send it as a tap (opens the Start menu, as on a PC keyboard).
-            if !self.platform_sent {
-                self.session.input(InputEvent::Key { scancode: keymap::LEFT_META, pressed: true });
+            match self.platform_sent.take() {
+                // Released on its own: send it as a tap (opens the Start menu, as on a PC keyboard).
+                None => {
+                    self.session.input(InputEvent::Key { scancode: keymap::LEFT_META, pressed: true });
+                    self.session.input(InputEvent::Key { scancode: keymap::LEFT_META, pressed: false });
+                }
+                Some(scancode) if scancode == keymap::LEFT_CONTROL && now.control => {}
+                Some(scancode) => self.session.input(InputEvent::Key { scancode, pressed: false }),
             }
-            self.session.input(InputEvent::Key { scancode: keymap::LEFT_META, pressed: false });
-            self.platform_sent = false;
         }
         self.modifiers = now;
     }

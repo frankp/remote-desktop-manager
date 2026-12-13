@@ -18,6 +18,8 @@ pub struct ConnectParams {
     pub height: u16,
     /// Display scaling to ask the server for, in percent (100 = none, 200 = Retina).
     pub scale_percent: u32,
+    /// Share clipboard text with the remote computer.
+    pub clipboard: bool,
 }
 
 /// Pixels of the remote desktop, BGRA8, row-major, no padding.
@@ -54,6 +56,8 @@ pub enum SessionEvent {
     Connected { width: u32, height: u32 },
     Disconnected { reason: String },
     Failed { error: String },
+    /// Text was copied on the remote computer; put it on this computer's clipboard.
+    RemoteClipboard { text: String },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -79,6 +83,8 @@ pub enum SessionCommand {
     Input(InputEvent),
     /// Releases every key and button held on the remote side, for when the view loses focus.
     ReleaseInput,
+    /// This computer's clipboard now holds this text; offer it to the remote computer.
+    LocalClipboard(String),
     /// Asks the server to change the desktop size (remote pixels). Servers may ignore it.
     Resize { width: u16, height: u16, scale_percent: u32 },
     Disconnect,

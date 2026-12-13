@@ -1,5 +1,7 @@
 //! RDP backend for `rdm-session`, built on IronRDP.
 
+mod clipboard;
+
 use std::sync::Arc;
 
 use anyhow::{Context as _, Result, bail};
@@ -148,6 +150,13 @@ async fn run(params: ConnectParams, backend: SessionBackend) -> Result<String> {
     // The display control channel lets the desktop follow the window size.
     let dynamic_channels = DrdynvcClient::new().with_dynamic_channel(DisplayControlClient::new(|_| Ok(Vec::new())));
     let mut connector = ClientConnector::new(build_config(&params), client_addr).with_static_channel(dynamic_channels);
+    let mut clipboard = if params.clipboard {
+        let (channel, clipboard) = clipboard::channel();
+        connector.attach_static_channel(channel);
+        Some(clipboard)
+    } else {
+        None
+    };
     let should_upgrade = ironrdp_tokio::connect_begin(&mut framed, &mut connector)
         .await
         .context("RDP negotiation failed")?;
@@ -233,6 +242,14 @@ async fn run(params: ConnectParams, backend: SessionBackend) -> Result<String> {
                         None => Vec::new(),
                     }
                 }
+                Ok(SessionCommand::LocalClipboard(text)) => match clipboard.as_mut().map(|c| c.set_local_text(&mut stage, text)) {
+                    Some(Ok(Some(bytes))) => vec![ActiveStageOutput::ResponseFrame(bytes)],
+                    Some(Err(error)) => {
+                        tracing::warn!(?error, "clipboard");
+                        Vec::new()
+                    }
+                    _ => Vec::new(),
+                },
                 Ok(SessionCommand::ReleaseInput) => {
                     let events = input.release_all();
                     stage.process_fastpath_input(&mut image, &events).context("could not send input")?
@@ -289,6 +306,22 @@ async fn run(params: ConnectParams, backend: SessionBackend) -> Result<String> {
                     break;
                 }
                 _ => {}
+            }
+        }
+        // A clipboard problem should not end the session, so it is only logged.
+        if let Some(clipboard) = clipboard.as_mut() {
+            for happened in clipboard.drain() {
+                match clipboard.handle(&mut stage, happened) {
+                    Ok((bytes, text)) => {
+                        if let Some(bytes) = bytes {
+                            framed.write_all(&bytes).await.context("connection lost")?;
+                        }
+                        if let Some(text) = text {
+                            let _ = events.send(SessionEvent::RemoteClipboard { text });
+                        }
+                    }
+                    Err(error) => tracing::warn!(?error, "clipboard"),
+                }
             }
         }
         if dirty {

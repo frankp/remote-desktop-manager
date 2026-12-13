@@ -12,6 +12,7 @@ fn main() -> anyhow::Result<()> {
     anyhow::ensure!(args.len() >= 4, "usage: screenshot <host> <port> <user> [out.png]");
     let out = args.get(4).cloned().unwrap_or_else(|| "screenshot.png".to_owned());
     let params = ConnectParams {
+        clipboard: false,
         host: args[1].clone(),
         port: args[2].parse()?,
         username: args[3].clone(),

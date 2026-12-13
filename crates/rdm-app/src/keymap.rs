@@ -89,6 +89,13 @@ pub fn scancode(key: &str) -> Option<u16> {
 pub const LEFT_SHIFT: u16 = 0x2A;
 pub const LEFT_CONTROL: u16 = 0x1D;
 pub const LEFT_ALT: u16 = 0x38;
+/// What to send for the platform key held together with another key. On macOS that is
+/// Ctrl, so Cmd+C, Cmd+V and other Mac shortcuts do the same thing on Windows; elsewhere
+/// it is the Windows key itself.
+pub fn platform_combo_scancode() -> u16 {
+    if cfg!(target_os = "macos") { LEFT_CONTROL } else { LEFT_META }
+}
+
 pub const LEFT_META: u16 = 0xE05B;
 
 #[cfg(test)]

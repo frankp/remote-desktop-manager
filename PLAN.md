@@ -47,6 +47,7 @@ crates/
 - Resize-with-window is written but unproven: the xrdp test server opens the display control channel and then ignores resize requests, so the re-activation path has never run. Needs a Windows host.
 - Window now follows the mockups: app-drawn title bar, bundled Inter and JetBrains Mono (OFL), sidebar with filter and collapsible groups, library table with details, new/edit/sign-in/delete as dialogs, right-click menu. Not built from the mockups yet: favourites, environment colour tags, group settings, import, and the Local resources and Gateway sections of the edit dialog.
 - `RDM_TEST_VIEW` (debug builds) opens a screen at launch for screenshots, for example `edit:<name>`, `delete:<name>`, `filter:<text>`.
+- Clipboard text works both ways (checked against xrdp). Local changes are noticed when the session gets focus and every second while it has it. On macOS, Cmd+key is sent as Ctrl+key; Cmd tapped alone is the Windows key. `RDM_TEST_CLIPBOARD` (debug builds) stands in for the OS clipboard.
 
 Test server: `./test/xrdp/run.sh` (localhost:3390, user `rdm`, password `rdm`).
 Run the app: `cargo run -p rdm-app`.

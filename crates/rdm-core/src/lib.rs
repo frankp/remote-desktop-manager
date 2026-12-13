@@ -25,6 +25,9 @@ pub struct Connection {
     /// When false, the desktop keeps the size it had at connect time and is scaled to fit.
     #[serde(default = "yes")]
     pub resize_with_window: bool,
+    /// Share clipboard text with the remote computer.
+    #[serde(default = "yes")]
+    pub share_clipboard: bool,
     /// Unix time (seconds) of the last connection attempt.
     #[serde(default)]
     pub last_connected: Option<i64>,
@@ -45,6 +48,7 @@ impl Connection {
             domain: None,
             group: String::new(),
             resize_with_window: true,
+            share_clipboard: true,
             last_connected: None,
         }
     }
@@ -244,6 +248,7 @@ mod tests {
         std::fs::write(&path, r#"{"connections":[{"id":"a","name":"n","host":"h","port":3389}]}"#).unwrap();
         let library = Library::load(&path).unwrap();
         assert!(library.connections[0].resize_with_window);
+        assert!(library.connections[0].share_clipboard);
         assert_eq!(library.theme, ThemeChoice::System);
     }
 
