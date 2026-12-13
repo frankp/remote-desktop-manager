@@ -55,7 +55,9 @@ pub enum SessionEvent {
     CertificatePrompt { info: CertificateInfo, reply: flume::Sender<bool> },
     Connected { width: u32, height: u32 },
     Disconnected { reason: String },
-    Failed { error: String },
+    /// The session could not start or broke. `lost` is true when the network connection
+    /// failed (unreachable, reset, timed out), where trying again may help.
+    Failed { error: String, lost: bool },
     /// Text was copied on the remote computer; put it on this computer's clipboard.
     RemoteClipboard { text: String },
 }

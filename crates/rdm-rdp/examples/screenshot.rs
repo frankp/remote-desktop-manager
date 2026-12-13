@@ -40,7 +40,7 @@ fn main() -> anyhow::Result<()> {
                     println!("connected: {width}x{height}");
                     settle_until = Some(std::time::Instant::now() + Duration::from_secs(4));
                 }
-                SessionEvent::Failed { error } => anyhow::bail!("failed: {error}"),
+                SessionEvent::Failed { error, .. } => anyhow::bail!("failed: {error}"),
                 SessionEvent::Disconnected { reason } => anyhow::bail!("disconnected: {reason}"),
                 SessionEvent::Connecting => println!("connecting"),
                 SessionEvent::RemoteClipboard { .. } => {}

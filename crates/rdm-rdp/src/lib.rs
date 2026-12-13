@@ -42,12 +42,37 @@ pub fn connect(runtime: &tokio::runtime::Handle, params: ConnectParams) -> Sessi
                 let _ = events.send(SessionEvent::Disconnected { reason });
             }
             Err(error) => {
-                tracing::error!(?error, "RDP session failed");
-                let _ = events.send(SessionEvent::Failed { error: describe_failure(&format!("{error:#}")) });
+                let lost = is_network_failure(&error);
+                tracing::error!(?error, lost, "RDP session failed");
+                let _ = events.send(SessionEvent::Failed { error: describe_failure(&format!("{error:#}")), lost });
             }
         }
     });
     handle
+}
+
+/// Whether the failure was the network rather than the server saying no, so that trying
+/// again later may work.
+pub fn is_network_failure(error: &anyhow::Error) -> bool {
+    use std::io::ErrorKind::*;
+    error.chain().any(|cause| {
+        cause.downcast_ref::<std::io::Error>().is_some_and(|io| {
+            matches!(
+                io.kind(),
+                ConnectionReset
+                    | ConnectionAborted
+                    | ConnectionRefused
+                    | NotConnected
+                    | BrokenPipe
+                    | TimedOut
+                    | UnexpectedEof
+                    | HostUnreachable
+                    | NetworkUnreachable
+                    | NetworkDown
+                    | AddrNotAvailable
+            )
+        })
+    }) || format!("{error}").starts_with("could not reach")
 }
 
 /// Turns the common Windows sign-in status codes into something a person can act on.
@@ -137,13 +162,36 @@ pub fn fingerprint(der: &[u8]) -> String {
     Sha256::digest(der).iter().map(|b| format!("{b:02X}")).collect::<Vec<_>>().join(":")
 }
 
+/// Longest wait for one step of connecting. The TLS step has none: it may be waiting for
+/// the user to decide about a certificate.
+const STEP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// Runs a step, turning a server that never answers into a timed-out I/O error, which
+/// counts as a network failure.
+async fn within<T, E>(limit: std::time::Duration, step: impl std::future::Future<Output = Result<T, E>>) -> Result<T>
+where
+    E: Into<anyhow::Error>,
+{
+    match tokio::time::timeout(limit, step).await {
+        Ok(result) => result.map_err(Into::into),
+        Err(_) => Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "the server did not answer in time").into()),
+    }
+}
+
 async fn run(params: ConnectParams, backend: SessionBackend) -> Result<String> {
     let SessionBackend { events, frame_dirty, frame, commands } = backend;
 
-    let tcp = TcpStream::connect((params.host.as_str(), params.port))
+    let tcp = within(STEP_TIMEOUT, TcpStream::connect((params.host.as_str(), params.port)))
         .await
         .with_context(|| format!("could not reach {}:{}", params.host, params.port))?;
     tcp.set_nodelay(true)?;
+    // Notice a network that disappeared silently (Wi-Fi gone, laptop asleep) within about
+    // half a minute; an idle RDP session otherwise sends nothing that could fail.
+    let keepalive = socket2::TcpKeepalive::new()
+        .with_time(std::time::Duration::from_secs(10))
+        .with_interval(std::time::Duration::from_secs(5))
+        .with_retries(3);
+    socket2::SockRef::from(&tcp).set_tcp_keepalive(&keepalive).context("could not enable keepalive")?;
     let client_addr = tcp.local_addr()?;
 
     let mut framed = TokioFramed::new(tcp);
@@ -157,7 +205,7 @@ async fn run(params: ConnectParams, backend: SessionBackend) -> Result<String> {
     } else {
         None
     };
-    let should_upgrade = ironrdp_tokio::connect_begin(&mut framed, &mut connector)
+    let should_upgrade = within(STEP_TIMEOUT, ironrdp_tokio::connect_begin(&mut framed, &mut connector))
         .await
         .context("RDP negotiation failed")?;
 
@@ -183,14 +231,17 @@ async fn run(params: ConnectParams, backend: SessionBackend) -> Result<String> {
 
     let mut framed = TokioFramed::new(tls);
     let mut network_client = ReqwestNetworkClient::new();
-    let outcome = ironrdp_tokio::connect_finalize(
-        upgraded,
-        connector,
-        &mut framed,
-        &mut network_client,
-        ServerName::new(params.host.clone()),
-        server_public_key,
-        None,
+    let outcome = within(
+        STEP_TIMEOUT * 2,
+        ironrdp_tokio::connect_finalize(
+            upgraded,
+            connector,
+            &mut framed,
+            &mut network_client,
+            ServerName::new(params.host.clone()),
+            server_public_key,
+            None,
+        ),
     )
     .await
     .context("sign-in failed")?;
@@ -380,6 +431,18 @@ fn copy_rect(image: &DecodedImage, rect: &InclusiveRectangle, frame: &rdm_sessio
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn network_failures_are_told_apart_from_refusals() {
+        let reset = anyhow::Error::from(std::io::Error::from(std::io::ErrorKind::ConnectionReset)).context("connection lost");
+        assert!(is_network_failure(&reset));
+        let unreachable = anyhow::anyhow!("no route").context("could not reach host:3389");
+        assert!(is_network_failure(&unreachable));
+        // A rejected certificate surfaces as an I/O error too, but trying again will not help.
+        let certificate = anyhow::Error::from(std::io::Error::new(std::io::ErrorKind::InvalidData, "bad certificate"));
+        assert!(!is_network_failure(&certificate));
+        assert!(!is_network_failure(&anyhow::anyhow!("STATUS_LOGON_FAILURE").context("sign-in failed")));
+    }
 
     #[test]
     fn logon_failure_is_explained_and_keeps_its_code() {

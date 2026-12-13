@@ -22,6 +22,7 @@ flume = "0.11"
 sha2 = "0.10"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 ironrdp-cliprdr = "0.9"
+socket2 = { version = "0.6", features = ["all"] }
 
 [dev-dependencies]
 image = { version = "0.25", default-features = false, features = ["png"] }

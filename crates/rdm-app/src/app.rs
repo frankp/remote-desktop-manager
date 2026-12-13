@@ -1,6 +1,7 @@
 //! The main window: title bar, connection sidebar, library, session tabs and dialogs.
 
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::OnceLock;
 
 use gpui_kit::component::checkbox::Checkbox;
@@ -12,7 +13,7 @@ use gpui_kit::*;
 use rdm_core::{Connection, Library, ThemeChoice, secrets};
 use rdm_session::ConnectParams;
 
-use crate::session_view::{CertificateTrusted, SessionView, Status};
+use crate::session_view::{CertificateTrusted, RECONNECT_ATTEMPTS, Reconnect, SessionView, Status};
 use crate::theme::{self, Colors, MONO, SANS};
 
 const SIDEBAR_WIDTH: f32 = 250.;
@@ -156,6 +157,7 @@ enum Section {
     General,
     Display,
     Local,
+    Connection,
 }
 
 /// The new/edit connection dialog. `id` is `None` for a new connection.
@@ -171,6 +173,7 @@ struct Editor {
     password: Entity<InputState>,
     resize_with_window: bool,
     share_clipboard: bool,
+    auto_reconnect: bool,
     error: Option<String>,
 }
 
@@ -407,9 +410,13 @@ impl RdmApp {
                 ("library", _) => self.show_library(window, cx),
                 ("filter", _) => self.filter.update(cx, |state, cx| state.set_value(argument.to_owned(), window, cx)),
                 ("collapse", _) => self.toggle_group(argument, cx),
-                ("display" | "local", _) => {
+                ("display" | "local" | "connection", _) => {
                     if let Some(editor) = self.editor.as_mut() {
-                        editor.section = if verb == "display" { Section::Display } else { Section::Local };
+                        editor.section = match verb {
+                            "display" => Section::Display,
+                            "local" => Section::Local,
+                            _ => Section::Connection,
+                        };
                     }
                 }
                 ("select", Some(id)) => self.select(&id, window, cx),
@@ -451,7 +458,7 @@ impl RdmApp {
     fn live(&self, connection_id: &str, cx: &App) -> Live {
         match self.tab_for(connection_id).map(|i| &self.tabs[i].view.read(cx).status) {
             Some(Status::Connected) => Live::Connected,
-            Some(Status::Connecting) => Live::Connecting,
+            Some(Status::Connecting | Status::Reconnecting { .. }) => Live::Connecting,
             _ => Live::Idle,
         }
     }
@@ -670,12 +677,21 @@ impl RdmApp {
             scale_percent: (scale * 100.).round() as u32,
             clipboard: connection.share_clipboard,
         };
+        // Keeps the settings, password included, in memory for as long as the tab is open.
+        let reconnect: Option<Reconnect> = connection.auto_reconnect.then(|| {
+            let params = params.clone();
+            Rc::new(move |width, height| {
+                let params = ConnectParams { width, height, ..params.clone() };
+                rdm_rdp::connect(runtime().handle(), params)
+            }) as Reconnect
+        });
         let handle = rdm_rdp::connect(runtime().handle(), params);
         let trusted = self.library.trusted_certificates.get(&connection.endpoint()).cloned();
         let title: SharedString = connection.name.clone().into();
         let follow_window = connection.resize_with_window;
         let share_clipboard = connection.share_clipboard;
-        let view = cx.new(|cx| SessionView::new(title, handle, trusted, follow_window, share_clipboard, window, cx));
+        let view =
+            cx.new(|cx| SessionView::new(title, handle, trusted, follow_window, share_clipboard, reconnect, window, cx));
         cx.observe(&view, |_, _, cx| cx.notify()).detach();
         let endpoint = connection.endpoint();
         cx.subscribe(&view, move |this, _, event: &CertificateTrusted, cx| {
@@ -749,6 +765,7 @@ impl RdmApp {
             password: input(window, cx, "", "Leave empty to keep the saved password", true),
             resize_with_window: c.resize_with_window,
             share_clipboard: c.share_clipboard,
+            auto_reconnect: c.auto_reconnect,
             error: None,
         };
         for state in [&editor.name, &editor.host, &editor.port, &editor.group, &editor.user, &editor.domain, &editor.password] {
@@ -804,6 +821,7 @@ impl RdmApp {
         }
         connection.resize_with_window = editor.resize_with_window;
         connection.share_clipboard = editor.share_clipboard;
+        connection.auto_reconnect = editor.auto_reconnect;
         let password = editor.password.read(cx).value().to_string();
         if !password.is_empty() {
             if let Err(error) = secrets::set_password(&connection.id, &password) {
@@ -1140,6 +1158,7 @@ impl RdmApp {
             let (status, note) = match &view.status {
                 Status::Connected => (c.okdot, None),
                 Status::Connecting => (c.warndot, Some(("connecting", c.warn))),
+                Status::Reconnecting { .. } => (c.warndot, Some(("reconnecting", c.warn))),
                 Status::Ended(_) => (c.idle, Some(("ended", c.mute))),
             };
             bar = bar.child(
@@ -1219,6 +1238,17 @@ impl RdmApp {
                         .h(px(26.))
                         .on_click(cx.listener(move |this, _, window, cx| this.close_tab(index, window, cx))),
                 ),
+            Status::Reconnecting { attempt } => bar
+                .child(div().flex_1().truncate().text_size(px(12.)).text_color(c.warn).child(format!(
+                    "Connection lost. Reconnecting, attempt {attempt} of {RECONNECT_ATTEMPTS}…"
+                )))
+                .child(button("stop-reconnecting", "Stop", Kind::Plain, &c).h(px(26.)).on_click(cx.listener(
+                    move |this, _, _, cx| {
+                        if let Some(tab) = this.tabs.get(index) {
+                            tab.view.update(cx, |view, cx| view.stop_reconnecting(cx));
+                        }
+                    },
+                ))),
             Status::Ended(reason) => bar
                 .child(div().flex_1().truncate().text_size(px(12.)).text_color(c.danger).child(reason.clone()))
                 .child(
@@ -1492,6 +1522,7 @@ impl RdmApp {
             ("section-general", "General", Section::General),
             ("section-display", "Display", Section::Display),
             ("section-local", "Local resources", Section::Local),
+            ("section-connection", "Connection", Section::Connection),
         ] {
             let selected = editor.section == section;
             nav = nav.child(
@@ -1569,6 +1600,22 @@ impl RdmApp {
                 )
                 .child(div().text_size(px(12.)).text_color(c.mute).line_height(px(17.)).child(
                     "Text you copy on either computer can be pasted on the other. Takes effect the next time you connect.",
+                )),
+            Section::Connection => body
+                .child(heading("SESSION", &c))
+                .child(
+                    Checkbox::new("auto-reconnect")
+                        .label("Reconnect automatically if the network drops")
+                        .checked(editor.auto_reconnect)
+                        .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                            if let Some(editor) = this.editor.as_mut() {
+                                editor.auto_reconnect = *checked;
+                            }
+                            cx.notify();
+                        })),
+                )
+                .child(div().text_size(px(12.)).text_color(c.mute).line_height(px(17.)).child(
+                    "Tries again for about four minutes, signing in with the same credentials. Takes effect the next time you connect.",
                 )),
         };
         modal(
@@ -1815,6 +1862,7 @@ impl RdmApp {
                 let endpoint = self.connection(&tab.connection_id).map(|x| x.endpoint()).unwrap_or_default();
                 match &view.status {
                     Status::Connecting => format!("Connecting to {endpoint}"),
+                    Status::Reconnecting { .. } => format!("Reconnecting to {endpoint}"),
                     Status::Connected => format!("Connected to {endpoint}"),
                     Status::Ended(_) => format!("Not connected to {endpoint}"),
                 }

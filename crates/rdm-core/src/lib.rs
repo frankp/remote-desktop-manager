@@ -28,6 +28,9 @@ pub struct Connection {
     /// Share clipboard text with the remote computer.
     #[serde(default = "yes")]
     pub share_clipboard: bool,
+    /// Reconnect by itself when the network drops.
+    #[serde(default = "yes")]
+    pub auto_reconnect: bool,
     /// Unix time (seconds) of the last connection attempt.
     #[serde(default)]
     pub last_connected: Option<i64>,
@@ -49,6 +52,7 @@ impl Connection {
             group: String::new(),
             resize_with_window: true,
             share_clipboard: true,
+            auto_reconnect: true,
             last_connected: None,
         }
     }
@@ -249,6 +253,7 @@ mod tests {
         let library = Library::load(&path).unwrap();
         assert!(library.connections[0].resize_with_window);
         assert!(library.connections[0].share_clipboard);
+        assert!(library.connections[0].auto_reconnect);
         assert_eq!(library.theme, ThemeChoice::System);
     }
 

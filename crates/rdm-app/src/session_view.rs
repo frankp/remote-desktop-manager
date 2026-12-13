@@ -25,7 +25,26 @@ impl EventEmitter<CertificateTrusted> for SessionView {}
 pub enum Status {
     Connecting,
     Connected,
+    /// The network dropped; trying again. `attempt` counts from 1.
+    Reconnecting { attempt: u32 },
     Ended(String),
+}
+
+/// Starts a new connection with the same settings at the given desktop size.
+pub type Reconnect = Rc<dyn Fn(u16, u16) -> SessionHandle>;
+
+/// How many times to try before giving up (about four minutes in all).
+pub const RECONNECT_ATTEMPTS: u32 = 20;
+
+/// Wait before each attempt: quick at first, then every 15 seconds.
+fn reconnect_delay(attempt: u32) -> Duration {
+    Duration::from_secs(match attempt {
+        0 | 1 => 1,
+        2 => 2,
+        3 => 4,
+        4 => 8,
+        _ => 15,
+    })
 }
 
 pub struct SessionView {
@@ -49,6 +68,13 @@ pub struct SessionView {
     /// The clipboard text last exchanged, so a change is offered once and not echoed back.
     last_clipboard: Option<String>,
     has_focus: bool,
+    /// Present when the connection should be restored automatically after a network drop.
+    reconnect: Option<Reconnect>,
+    /// Counts connections in this tab; events from an earlier one are ignored.
+    generation: u64,
+    /// Whether this tab has been connected at least once. A first attempt that fails is
+    /// more likely a wrong address than a dropped network, so it is not retried.
+    ever_connected: bool,
     /// Size of the view in device pixels, as last painted.
     view_pixels: Rc<Cell<(u32, u32, f32)>>,
     /// The view size seen on the previous resize tick, to wait until the window settles.
@@ -74,6 +100,7 @@ impl SessionView {
         trusted_fingerprint: Option<String>,
         follow_window: bool,
         share_clipboard: bool,
+        reconnect: Option<Reconnect>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -94,27 +121,7 @@ impl SessionView {
         })
         .detach();
 
-        let events = session.events.clone();
-        cx.spawn(async move |this, cx| {
-            while let Ok(event) = events.recv_async().await {
-                if this.update(cx, |this, cx| this.on_event(event, cx)).is_err() {
-                    break;
-                }
-            }
-        })
-        .detach();
-
-        let dirty = session.frame_dirty.clone();
-        cx.spawn(async move |this, cx| {
-            while dirty.recv_async().await.is_ok() {
-                if this.update(cx, |this, cx| this.refresh_image(cx)).is_err() {
-                    break;
-                }
-                // Coalesce bursts of damage into at most ~120 uploads a second.
-                cx.background_executor().timer(Duration::from_millis(8)).await;
-            }
-        })
-        .detach();
+        Self::listen(&session, 0, cx);
 
         // Follow the window: once its size has been stable for a moment, ask for a matching desktop.
         cx.spawn(async move |this, cx| {
@@ -148,12 +155,107 @@ impl SessionView {
             share_clipboard,
             last_clipboard: None,
             has_focus: true,
+            reconnect,
+            generation: 0,
+            ever_connected: false,
             view_pixels: Rc::new(Cell::new((0, 0, 1.))),
             settling: (0, 0),
             requested: (0, 0),
             follow_window,
             certificate: None,
             trusted_fingerprint,
+        }
+    }
+
+    /// Forwards a connection's events and frames to this view, for as long as it is the
+    /// current one.
+    fn listen(session: &SessionHandle, generation: u64, cx: &mut Context<Self>) {
+        let events = session.events.clone();
+        cx.spawn(async move |this, cx| {
+            while let Ok(event) = events.recv_async().await {
+                let alive = this.update(cx, |this, cx| {
+                    if this.generation == generation {
+                        this.on_event(event, cx);
+                    }
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        let dirty = session.frame_dirty.clone();
+        cx.spawn(async move |this, cx| {
+            while dirty.recv_async().await.is_ok() {
+                let alive = this.update(cx, |this, cx| {
+                    if this.generation == generation {
+                        this.refresh_image(cx);
+                    }
+                });
+                if alive.is_err() {
+                    break;
+                }
+                // Coalesce bursts of damage into at most ~120 uploads a second.
+                cx.background_executor().timer(Duration::from_millis(8)).await;
+            }
+        })
+        .detach();
+    }
+
+    /// Waits, then tries the next reconnection, unless something else happened meanwhile.
+    fn schedule_reconnect(&mut self, cx: &mut Context<Self>) {
+        let attempt = match self.status {
+            Status::Reconnecting { attempt } => attempt + 1,
+            _ => 1,
+        };
+        if attempt > RECONNECT_ATTEMPTS {
+            self.status = Status::Ended("The connection was lost and could not be restored.".into());
+            return;
+        }
+        tracing::info!(attempt, "connection lost, reconnecting");
+        self.status = Status::Reconnecting { attempt };
+        self.release_input();
+        let generation = self.generation;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(reconnect_delay(attempt)).await;
+            this.update(cx, |this, cx| {
+                let still_waiting = matches!(this.status, Status::Reconnecting { attempt: a } if a == attempt);
+                if this.generation == generation && still_waiting {
+                    this.reconnect_now(cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn reconnect_now(&mut self, cx: &mut Context<Self>) {
+        let Some(reconnect) = self.reconnect.clone() else { return };
+        // Match the view as it is now if the desktop follows the window; otherwise keep the size.
+        let (view_width, view_height, _) = self.view_pixels.get();
+        let (width, height) = if self.follow_window && view_width > 0 {
+            (view_width.clamp(640, 8192) & !1, view_height.clamp(480, 8192) & !1)
+        } else {
+            (self.remote_size.width.max(640), self.remote_size.height.max(480))
+        };
+        self.session.disconnect();
+        self.session = Arc::new(reconnect(width as u16, height as u16));
+        self.generation += 1;
+        self.requested = (0, 0);
+        // The new connection's clipboard channel starts empty; offer the local text again.
+        self.last_clipboard = None;
+        Self::listen(&self.session.clone(), self.generation, cx);
+        cx.notify();
+    }
+
+    /// Gives up on reconnecting; the tab then offers to sign in again or close.
+    pub fn stop_reconnecting(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.status, Status::Reconnecting { .. }) {
+            self.generation += 1;
+            self.session.disconnect();
+            self.status = Status::Ended("The connection was lost.".into());
+            cx.notify();
         }
     }
 
@@ -167,7 +269,12 @@ impl SessionView {
 
     fn on_event(&mut self, event: SessionEvent, cx: &mut Context<Self>) {
         match event {
-            SessionEvent::Connecting => self.status = Status::Connecting,
+            // A reconnection attempt starting keeps the reconnecting state and its count.
+            SessionEvent::Connecting => {
+                if !matches!(self.status, Status::Reconnecting { .. }) {
+                    self.status = Status::Connecting;
+                }
+            }
             SessionEvent::CertificatePrompt { info, reply } => {
                 // Debug builds only: lets automated runs against the local test server skip the prompt.
                 if cfg!(debug_assertions) && std::env::var_os("RDM_TEST_TRUST").is_some() {
@@ -180,10 +287,17 @@ impl SessionView {
             }
             SessionEvent::Connected { width, height } => {
                 self.status = Status::Connected;
+                self.ever_connected = true;
                 self.remote_size = size(width, height);
             }
             SessionEvent::Disconnected { reason } => self.status = Status::Ended(reason),
-            SessionEvent::Failed { error } => self.status = Status::Ended(error),
+            SessionEvent::Failed { error, lost } => {
+                if lost && self.ever_connected && self.reconnect.is_some() {
+                    self.schedule_reconnect(cx);
+                } else {
+                    self.status = Status::Ended(error);
+                }
+            }
             SessionEvent::RemoteClipboard { text } => {
                 if test_clipboard().is_some() {
                     tracing::info!(text, "remote clipboard (test mode, not written to the OS clipboard)");
@@ -428,8 +542,11 @@ impl Render for SessionView {
             Status::Connecting => Some("Connecting…".to_owned()),
             Status::Connected if image.is_none() => Some("Waiting for the first frame…".to_owned()),
             Status::Connected => None,
+            Status::Reconnecting { .. } => Some("Connection lost. Reconnecting…".to_owned()),
             Status::Ended(reason) => Some(reason.clone()),
         };
+        // The last picture stays visible behind the message while reconnecting.
+        let dim = matches!(self.status, Status::Reconnecting { .. }) && image.is_some();
 
         div()
             .id("session")
@@ -520,7 +637,8 @@ impl Render for SessionView {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .text_color(rgb(0x9aa3b5))
+                        .when(dim, |el| el.bg(rgb(0x0a0c10).opacity(0.7)).text_color(rgb(0xe6e8ee)))
+                        .when(!dim, |el| el.text_color(rgb(0x9aa3b5)))
                         .child(div().max_w(px(560.)).text_center().child(message)),
                 )
             })

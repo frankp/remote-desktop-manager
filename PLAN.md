@@ -49,6 +49,7 @@ crates/
 - `RDM_TEST_VIEW` (debug builds) opens a screen at launch for screenshots, for example `edit:<name>`, `delete:<name>`, `filter:<text>`.
 - Clipboard text works both ways (checked against xrdp). Local changes are noticed when the session gets focus and every second while it has it. On macOS, Cmd+key is sent as Ctrl+key; Cmd tapped alone is the Windows key. `RDM_TEST_CLIPBOARD` (debug builds) stands in for the OS clipboard.
 - Full screen: toolbar button, Cmd+Ctrl+F (macOS) or Ctrl+Alt+Enter (elsewhere), or the window's own control. With a session in front only the session shows; a bar appears at the top edge. `RDM_TEST_VIEW=fullscreen` / `bar` lays this out without taking over the display. The real OS full-screen switch is untested by me.
+- Automatic reconnect: after a working session loses the network (reset, timeout, unreachable), it retries up to 20 times over about four minutes, signing in with the same credentials, with a Stop button. Sign-in refusals, server logoffs and a first connection that fails are not retried. TCP keepalive notices a silently dropped network within about 30 seconds; connection steps time out after 15–30 seconds. Checked by dropping `test/xrdp/relay.py` (127.0.0.1:3391 → 3390); killing xrdp's own connection process does not work as a test because Docker Desktop's port forwarding keeps the Mac side open.
 
 Test server: `./test/xrdp/run.sh` (localhost:3390, user `rdm`, password `rdm`).
 Run the app: `cargo run -p rdm-app`.
