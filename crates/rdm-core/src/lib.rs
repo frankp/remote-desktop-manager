@@ -22,6 +22,13 @@ pub struct Connection {
     /// Empty means ungrouped.
     #[serde(default)]
     pub group: String,
+    /// When false, the desktop keeps the size it had at connect time and is scaled to fit.
+    #[serde(default = "yes")]
+    pub resize_with_window: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 impl Connection {
@@ -34,6 +41,7 @@ impl Connection {
             username: String::new(),
             domain: None,
             group: String::new(),
+            resize_with_window: true,
         }
     }
 
@@ -177,6 +185,16 @@ mod tests {
         library.trusted_certificates.insert("sql.example:3389".into(), "AA:BB".into());
         library.save(&path).unwrap();
         assert_eq!(Library::load(&path).unwrap(), library);
+    }
+
+    #[test]
+    fn older_files_without_newer_fields_still_load_with_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("library.json");
+        std::fs::write(&path, r#"{"connections":[{"id":"a","name":"n","host":"h","port":3389}]}"#).unwrap();
+        let library = Library::load(&path).unwrap();
+        assert!(library.connections[0].resize_with_window);
+        assert_eq!(library.theme, ThemeChoice::System);
     }
 
     #[test]

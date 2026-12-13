@@ -120,6 +120,7 @@ struct Editor {
     group: Entity<InputState>,
     account: Entity<InputState>,
     password: Entity<InputState>,
+    resize_with_window: bool,
     error: Option<String>,
 }
 
@@ -142,6 +143,8 @@ pub struct RdmApp {
     editor: Option<Editor>,
     sign_in: Option<SignIn>,
     palette: Option<Palette>,
+    /// Holds keyboard focus when nothing else does, so app shortcuts always work.
+    focus: FocusHandle,
     /// Connections opened from the palette without saving; gone when the app closes.
     transient: Vec<Connection>,
 }
@@ -170,6 +173,7 @@ impl RdmApp {
             editor: None,
             sign_in: None,
             palette: None,
+            focus: cx.focus_handle(),
             transient: Vec::new(),
         };
         cx.observe_window_appearance(window, |this, window, cx| {
@@ -520,7 +524,8 @@ impl RdmApp {
         let handle = rdm_rdp::connect(runtime().handle(), params);
         let trusted = self.library.trusted_certificates.get(&connection.endpoint()).cloned();
         let title: SharedString = connection.name.clone().into();
-        let view = cx.new(|cx| SessionView::new(title, handle, trusted, window, cx));
+        let follow_window = connection.resize_with_window;
+        let view = cx.new(|cx| SessionView::new(title, handle, trusted, follow_window, window, cx));
         cx.observe(&view, |_, _, cx| cx.notify()).detach();
         let endpoint = connection.endpoint();
         cx.subscribe(&view, move |this, _, event: &CertificateTrusted, cx| {
@@ -567,6 +572,7 @@ impl RdmApp {
             group: input(window, cx, &c.group, "Group, for example Production", false),
             account: input(window, cx, &c.account(), "User name, or DOMAIN\\user", false),
             password: input(window, cx, "", "Leave empty to keep the saved password", true),
+            resize_with_window: c.resize_with_window,
             error: None,
         });
         self.active_tab = None;
@@ -599,6 +605,7 @@ impl RdmApp {
         connection.port = port;
         connection.group = text(&editor.group, cx);
         connection.set_account(&text(&editor.account, cx));
+        connection.resize_with_window = editor.resize_with_window;
         let password = editor.password.read(cx).value().to_string();
         if !password.is_empty() {
             if let Err(error) = secrets::set_password(&connection.id, &password) {
@@ -606,6 +613,11 @@ impl RdmApp {
             }
         }
         let id = connection.id.clone();
+        // Apply the display choice to a session that is already open.
+        if let Some(index) = self.tab_for(&id) {
+            let follow = connection.resize_with_window;
+            self.tabs[index].view.update(cx, |view, _| view.set_follow_window(follow));
+        }
         self.library.upsert(connection);
         self.save();
         self.editor = None;
@@ -844,6 +856,20 @@ impl RdmApp {
                 .child(Self::field("Group", &editor.group, cx))
                 .child(Self::field("User name", &editor.account, cx))
                 .child(Self::field("Password (saved in the OS keychain)", &editor.password, cx))
+                .child(
+                    Checkbox::new("resize-with-window")
+                        .label("Resize the remote desktop when the window changes size")
+                        .checked(editor.resize_with_window)
+                        .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                            if let Some(editor) = this.editor.as_mut() {
+                                editor.resize_with_window = *checked;
+                            }
+                            cx.notify();
+                        })),
+                )
+                .child(div().text_xs().text_color(theme.muted_foreground).child(
+                    "When off, the desktop keeps the size it had when you connected and is scaled to fit the window.",
+                ))
                 .when_some(editor.error.clone(), |el, error| el.child(div().text_sm().text_color(theme.danger).child(error)))
                 .child(
                     div()
@@ -1004,7 +1030,12 @@ impl RdmApp {
 }
 
 impl Render for RdmApp {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Shortcuts are delivered to the focused element's ancestors, so something inside
+        // this view must always have focus.
+        if window.focused(cx).is_none() {
+            window.focus(&self.focus, cx);
+        }
         let theme = cx.theme();
         let (background, foreground, muted_foreground, danger) =
             (theme.background, theme.foreground, theme.muted_foreground, theme.danger);
@@ -1035,6 +1066,7 @@ impl Render for RdmApp {
         });
         div()
             .id("root")
+            .track_focus(&self.focus)
             .relative()
             .size_full()
             .flex()

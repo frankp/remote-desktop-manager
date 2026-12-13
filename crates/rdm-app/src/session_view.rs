@@ -49,6 +49,8 @@ pub struct SessionView {
     settling: (u32, u32),
     /// The last size asked of the server, so a refused resize is not repeated forever.
     requested: (u32, u32),
+    /// Whether to ask the server to resize the desktop when the view changes size.
+    follow_window: bool,
     certificate: Option<(CertificateInfo, flume::Sender<bool>)>,
     /// Fingerprint the user trusted for this endpoint on an earlier visit.
     trusted_fingerprint: Option<String>,
@@ -59,6 +61,7 @@ impl SessionView {
         title: SharedString,
         session: SessionHandle,
         trusted_fingerprint: Option<String>,
+        follow_window: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -116,6 +119,7 @@ impl SessionView {
             view_pixels: Rc::new(Cell::new((0, 0, 1.))),
             settling: (0, 0),
             requested: (0, 0),
+            follow_window,
             certificate: None,
             trusted_fingerprint,
         }
@@ -208,8 +212,14 @@ impl SessionView {
         self.session.input(InputEvent::MouseButton { button, pressed });
     }
 
+    pub fn set_follow_window(&mut self, follow: bool) {
+        self.follow_window = follow;
+        // Forget the last request so turning this back on resizes straight away.
+        self.requested = (0, 0);
+    }
+
     fn follow_view_size(&mut self) {
-        if !matches!(self.status, Status::Connected) {
+        if !self.follow_window || !matches!(self.status, Status::Connected) {
             return;
         }
         let (width, height, scale) = self.view_pixels.get();
