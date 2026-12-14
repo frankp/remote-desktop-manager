@@ -202,6 +202,18 @@ fn runtime() -> &'static tokio::runtime::Runtime {
     RUNTIME.get_or_init(|| tokio::runtime::Runtime::new().expect("tokio runtime"))
 }
 
+/// One file's outcome in the import report.
+struct ImportLine {
+    file: String,
+    outcome: ImportOutcome,
+}
+
+enum ImportOutcome {
+    Added { name: String, warnings: Vec<String> },
+    AlreadySaved { name: String },
+    Failed(String),
+}
+
 struct Tab {
     connection_id: String,
     view: Entity<SessionView>,
@@ -278,6 +290,8 @@ pub struct RdmApp {
     editor: Option<Editor>,
     sign_in: Option<SignIn>,
     confirm_delete: Option<String>,
+    /// What the last import did, file by file, shown until dismissed.
+    import_report: Option<Vec<ImportLine>>,
     palette: Option<Palette>,
     /// Holds keyboard focus when nothing else does, so app shortcuts always work.
     focus: FocusHandle,
@@ -454,6 +468,7 @@ impl RdmApp {
             editor: None,
             sign_in: None,
             confirm_delete: None,
+            import_report: None,
             palette: None,
             focus: cx.focus_handle(),
             transient: Vec::new(),
@@ -558,6 +573,11 @@ impl RdmApp {
                 ("duplicate", Some(id)) => self.duplicate(&id, window, cx),
                 ("favorite", Some(id)) => self.toggle_favorite(&id, window, cx),
                 ("group", _) => self.edit_group(argument, window, cx),
+                // import:<path>,<path>…
+                ("import", _) => {
+                    let paths: Vec<PathBuf> = argument.split(',').map(PathBuf::from).collect();
+                    self.import_files(&paths, window, cx);
+                }
                 ("general", _) => {
                     if let Some(editor) = self.editor.as_mut() {
                         editor.section = Section::General;
@@ -621,6 +641,7 @@ impl RdmApp {
             || self.editor.is_some()
             || self.sign_in.is_some()
             || self.confirm_delete.is_some()
+            || self.import_report.is_some()
     }
 
     /// Puts keyboard focus back on the session in front, or on the window itself.
@@ -639,6 +660,7 @@ impl RdmApp {
         self.editor = None;
         self.sign_in = None;
         self.confirm_delete = None;
+        self.import_report = None;
         self.restore_focus(window, cx);
         cx.notify();
     }
@@ -1289,6 +1311,86 @@ impl RdmApp {
         }
         self.save();
         self.close_dialogs(window, cx);
+    }
+
+    /// Asks for `.rdp` files and imports them.
+    fn choose_rdp_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let chosen = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("Import".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = chosen.await {
+                this.update_in(cx, |this, window, cx| this.import_files(&paths, window, cx))
+                    .ok();
+            }
+        })
+        .detach();
+    }
+
+    /// Adds a connection for each `.rdp` file, skipping ones already saved, and reports
+    /// what happened to each file.
+    fn import_files(&mut self, paths: &[PathBuf], window: &mut Window, cx: &mut Context<Self>) {
+        let is_rdp = |path: &PathBuf| {
+            path.extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("rdp"))
+        };
+        if !paths.iter().any(is_rdp) {
+            self.notice = Some("Only .rdp connection files can be imported.".into());
+            cx.notify();
+            return;
+        }
+        let mut report = Vec::new();
+        let mut first = None;
+        for path in paths.iter().filter(|p| is_rdp(p)) {
+            let file = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let stem = path
+                .file_stem()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let outcome = match std::fs::read(path)
+                .map_err(anyhow::Error::from)
+                .and_then(|bytes| rdm_core::rdp_file::parse(&stem, &bytes))
+            {
+                Err(error) => ImportOutcome::Failed(format!("Could not be read: {error:#}.")),
+                Ok(imported) => {
+                    let new = imported.connection;
+                    let saved = self.library.connections.iter().find(|c| {
+                        c.name == new.name
+                            && c.host.eq_ignore_ascii_case(&new.host)
+                            && c.port == new.port
+                    });
+                    match saved {
+                        Some(saved) => ImportOutcome::AlreadySaved {
+                            name: saved.name.clone(),
+                        },
+                        None => {
+                            first.get_or_insert(new.id.clone());
+                            let name = new.name.clone();
+                            self.library.upsert(new);
+                            ImportOutcome::Added {
+                                name,
+                                warnings: imported.warnings,
+                            }
+                        }
+                    }
+                }
+            };
+            report.push(ImportLine { file, outcome });
+        }
+        if first.is_some() {
+            self.save();
+        }
+        self.selected = first.or(self.selected.take());
+        self.close_dialogs(window, cx);
+        self.show_library(window, cx);
+        self.import_report = Some(report);
+        cx.notify();
     }
 
     /// Copies a connection, with its saved password, and selects the copy.
@@ -2129,14 +2231,31 @@ impl RdmApp {
                             .px(px(20.))
                             .pt(px(16.))
                             .pb(px(12.))
+                            .flex()
+                            .items_start()
                             .child(
                                 div()
-                                    .text_size(px(20.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(c.strong)
-                                    .child("All connections"),
+                                    .flex_1()
+                                    .child(
+                                        div()
+                                            .text_size(px(20.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(c.strong)
+                                            .child("All connections"),
+                                    )
+                                    .child(div().mt(px(4.)).text_color(c.mute).child(summary)),
                             )
-                            .child(div().mt(px(4.)).text_color(c.mute).child(summary)),
+                            .child(
+                                button("import-rdp", "Import .rdp files", Kind::Plain, &c)
+                                    .h(px(28.))
+                                    .tooltip(|window, cx| {
+                                        Tooltip::new("Or drop .rdp files onto the window")
+                                            .build(window, cx)
+                                    })
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.choose_rdp_files(window, cx)
+                                    })),
+                            ),
                     )
                     .child(
                         div()
@@ -2948,6 +3067,124 @@ impl RdmApp {
         )
     }
 
+    fn render_import_report(
+        &self,
+        report: &[ImportLine],
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let c = theme::colors(cx);
+        let added = report
+            .iter()
+            .filter(|line| matches!(line.outcome, ImportOutcome::Added { .. }))
+            .count();
+        let title = match added {
+            0 => "Nothing imported".to_owned(),
+            1 => "Imported 1 connection".to_owned(),
+            n => format!("Imported {n} connections"),
+        };
+        let mut lines = div()
+            .id("import-lines")
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .px(px(18.))
+            .py(px(16.))
+            .max_h(px(360.))
+            .overflow_y_scroll();
+        for line in report {
+            let (mark, mark_color, heading, notes): (&str, Hsla, String, Vec<String>) =
+                match &line.outcome {
+                    ImportOutcome::Added { name, warnings } if warnings.is_empty() => {
+                        ("✓", c.okdot, name.clone(), vec![])
+                    }
+                    ImportOutcome::Added { name, warnings } => {
+                        ("✓", c.warndot, name.clone(), warnings.clone())
+                    }
+                    ImportOutcome::AlreadySaved { name } => (
+                        "–",
+                        c.mute,
+                        name.clone(),
+                        vec![format!("Already saved as {name}, so it was skipped.")],
+                    ),
+                    ImportOutcome::Failed(error) => {
+                        ("✕", c.danger, line.file.clone(), vec![error.clone()])
+                    }
+                };
+            lines = lines.child(
+                div()
+                    .flex()
+                    .gap(px(10.))
+                    .child(
+                        div()
+                            .w(px(14.))
+                            .flex_none()
+                            .text_color(mark_color)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(mark),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(c.strong)
+                                    .truncate()
+                                    .child(heading.clone()),
+                            )
+                            .when(heading != line.file, |el| {
+                                el.child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .text_color(c.faint)
+                                        .font_family(MONO)
+                                        .truncate()
+                                        .child(line.file.clone()),
+                                )
+                                .children(notes.into_iter().map(|note| {
+                                    div()
+                                        .mt(px(3.))
+                                        .text_size(px(12.))
+                                        .text_color(c.text2)
+                                        .line_height(px(17.))
+                                        .child(note)
+                                }))
+                            }),
+                    ),
+            );
+        }
+        modal(
+            &c,
+            None,
+            card("import-report", 460., &c)
+                .child(
+                    div()
+                        .px(px(18.))
+                        .py(px(14.))
+                        .border_b_1()
+                        .border_color(c.line)
+                        .text_size(px(15.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(c.strong)
+                        .child(title),
+                )
+                .child(lines)
+                .child(
+                    div()
+                        .flex()
+                        .justify_end()
+                        .px(px(18.))
+                        .py(px(12.))
+                        .border_t_1()
+                        .border_color(c.line)
+                        .child(button("import-done", "Done", Kind::Primary, &c).on_click(
+                            cx.listener(|this, _, window, cx| this.close_dialogs(window, cx)),
+                        )),
+                ),
+        )
+    }
+
     /// Full screen with a session in front: the session alone, with a bar at the top edge
     /// that appears under the mouse (and stays while the session is not connected).
     fn render_full_screen(&self, index: usize, cx: &mut Context<Self>) -> impl IntoElement {
@@ -3139,6 +3376,9 @@ impl Render for RdmApp {
                     this.open_palette(window, cx)
                 }
             }))
+            .on_drop(cx.listener(|this, dropped: &ExternalPaths, window, cx| {
+                this.import_files(dropped.paths(), window, cx)
+            }))
             // Seen before the focused control gets the key, so Esc closes a dialog even
             // from inside a text field.
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
@@ -3207,6 +3447,8 @@ impl Render for RdmApp {
                     el.child(self.render_editor(editor, cx))
                 } else if let Some(sign_in) = &self.sign_in {
                     el.child(self.render_sign_in(sign_in, cx))
+                } else if let Some(report) = &self.import_report {
+                    el.child(self.render_import_report(report, cx))
                 } else {
                     el
                 }

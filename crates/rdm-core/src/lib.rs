@@ -1,5 +1,6 @@
 //! Saved connections, settings and secrets. No UI and no protocol code.
 
+pub mod rdp_file;
 pub mod secrets;
 
 use std::collections::{BTreeMap, BTreeSet};
