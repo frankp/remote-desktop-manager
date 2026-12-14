@@ -93,7 +93,11 @@ pub const LEFT_ALT: u16 = 0x38;
 /// Ctrl, so Cmd+C, Cmd+V and other Mac shortcuts do the same thing on Windows; elsewhere
 /// it is the Windows key itself.
 pub fn platform_combo_scancode() -> u16 {
-    if cfg!(target_os = "macos") { LEFT_CONTROL } else { LEFT_META }
+    if cfg!(target_os = "macos") {
+        LEFT_CONTROL
+    } else {
+        LEFT_META
+    }
 }
 
 pub const LEFT_META: u16 = 0xE05B;

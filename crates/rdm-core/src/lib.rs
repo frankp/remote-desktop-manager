@@ -86,7 +86,10 @@ impl Connection {
 }
 
 /// "Today", "Yesterday" or a date such as "3 Dec 2026", in the time zone of `now`.
-pub fn describe_last_connected<Tz: chrono::TimeZone>(timestamp: Option<i64>, now: &chrono::DateTime<Tz>) -> String {
+pub fn describe_last_connected<Tz: chrono::TimeZone>(
+    timestamp: Option<i64>,
+    now: &chrono::DateTime<Tz>,
+) -> String {
     use chrono::Datelike as _;
     let Some(then) = timestamp.and_then(|t| chrono::DateTime::from_timestamp(t, 0)) else {
         return "Never".to_owned();
@@ -96,8 +99,15 @@ pub fn describe_last_connected<Tz: chrono::TimeZone>(timestamp: Option<i64>, now
         0 => "Today".to_owned(),
         1 => "Yesterday".to_owned(),
         _ => {
-            const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
-            format!("{} {} {}", then.day(), MONTHS[then.month0() as usize], then.year())
+            const MONTHS: [&str; 12] = [
+                "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+            ];
+            format!(
+                "{} {} {}",
+                then.day(),
+                MONTHS[then.month0() as usize],
+                then.year()
+            )
         }
     }
 }
@@ -142,13 +152,17 @@ impl Library {
         if let Some(path) = std::env::var_os("RDM_LIBRARY") {
             return PathBuf::from(path);
         }
-        dirs::config_dir().unwrap_or_else(|| PathBuf::from(".")).join("rdm").join("library.json")
+        dirs::config_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("rdm")
+            .join("library.json")
     }
 
     /// Loads the library; a missing file is an empty library.
     pub fn load(path: &Path) -> Result<Self> {
         match std::fs::read_to_string(path) {
-            Ok(text) => serde_json::from_str(&text).with_context(|| format!("{} is not a valid library", path.display())),
+            Ok(text) => serde_json::from_str(&text)
+                .with_context(|| format!("{} is not a valid library", path.display())),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
             Err(error) => Err(error).with_context(|| format!("could not read {}", path.display())),
         }
@@ -161,7 +175,8 @@ impl Library {
         }
         let temporary = path.with_extension("json.tmp");
         std::fs::write(&temporary, serde_json::to_string_pretty(self)?)?;
-        std::fs::rename(&temporary, path).with_context(|| format!("could not write {}", path.display()))
+        std::fs::rename(&temporary, path)
+            .with_context(|| format!("could not write {}", path.display()))
     }
 
     pub fn get(&self, id: &str) -> Option<&Connection> {
@@ -194,7 +209,12 @@ impl Library {
             name = format!("{} - copy {number}", original.name);
             number += 1;
         }
-        let copy = Connection { id: Connection::new("", "").id, name, last_connected: None, ..original };
+        let copy = Connection {
+            id: Connection::new("", "").id,
+            name,
+            last_connected: None,
+            ..original
+        };
         self.upsert(copy.clone());
         Some(copy)
     }
@@ -202,7 +222,10 @@ impl Library {
     pub fn grouped(&self) -> Vec<(String, Vec<&Connection>)> {
         let mut groups: BTreeMap<(bool, String), Vec<&Connection>> = BTreeMap::new();
         for connection in &self.connections {
-            groups.entry((connection.group.is_empty(), connection.group.clone())).or_default().push(connection);
+            groups
+                .entry((connection.group.is_empty(), connection.group.clone()))
+                .or_default()
+                .push(connection);
         }
         groups
             .into_iter()
@@ -240,7 +263,9 @@ mod tests {
         let path = dir.path().join("nested").join("library.json");
         let mut library = sample();
         library.theme = ThemeChoice::Dark;
-        library.trusted_certificates.insert("sql.example:3389".into(), "AA:BB".into());
+        library
+            .trusted_certificates
+            .insert("sql.example:3389".into(), "AA:BB".into());
         library.save(&path).unwrap();
         assert_eq!(Library::load(&path).unwrap(), library);
     }
@@ -249,7 +274,11 @@ mod tests {
     fn older_files_without_newer_fields_still_load_with_defaults() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("library.json");
-        std::fs::write(&path, r#"{"connections":[{"id":"a","name":"n","host":"h","port":3389}]}"#).unwrap();
+        std::fs::write(
+            &path,
+            r#"{"connections":[{"id":"a","name":"n","host":"h","port":3389}]}"#,
+        )
+        .unwrap();
         let library = Library::load(&path).unwrap();
         assert!(library.connections[0].resize_with_window);
         assert!(library.connections[0].share_clipboard);
@@ -263,7 +292,13 @@ mod tests {
         // 14 Dec 2026 09:00 in UTC+10; "then" values are chosen around local midnight.
         let zone = chrono::FixedOffset::east_opt(10 * 3600).unwrap();
         let now = zone.with_ymd_and_hms(2026, 12, 14, 9, 0, 0).unwrap();
-        let at = |d, h| Some(zone.with_ymd_and_hms(2026, 12, d, h, 0, 0).unwrap().timestamp());
+        let at = |d, h| {
+            Some(
+                zone.with_ymd_and_hms(2026, 12, d, h, 0, 0)
+                    .unwrap()
+                    .timestamp(),
+            )
+        };
         assert_eq!(describe_last_connected(None, &now), "Never");
         assert_eq!(describe_last_connected(at(14, 1), &now), "Today");
         assert_eq!(describe_last_connected(at(13, 23), &now), "Yesterday");
@@ -273,14 +308,27 @@ mod tests {
     #[test]
     fn duplicate_copies_settings_under_a_new_id_and_a_free_name() {
         let mut library = sample();
-        let original = library.connections.iter().find(|c| c.name == "sql-primary").unwrap().clone();
+        let original = library
+            .connections
+            .iter()
+            .find(|c| c.name == "sql-primary")
+            .unwrap()
+            .clone();
         let first = library.duplicate(&original.id).unwrap();
         let second = library.duplicate(&original.id).unwrap();
         assert_eq!(first.name, "sql-primary - copy");
         assert_eq!(second.name, "sql-primary - copy 2");
         assert_ne!(first.id, original.id);
         assert_ne!(first.id, second.id);
-        assert_eq!((&first.host, first.port, &first.group, &first.username), (&original.host, original.port, &original.group, &original.username));
+        assert_eq!(
+            (&first.host, first.port, &first.group, &first.username),
+            (
+                &original.host,
+                original.port,
+                &original.group,
+                &original.username
+            )
+        );
         assert_eq!(first.last_connected, None);
         assert!(library.get(&first.id).is_some());
         assert!(library.duplicate("no-such-id").is_none());
@@ -289,7 +337,10 @@ mod tests {
     #[test]
     fn missing_file_is_an_empty_library() {
         let dir = tempfile::tempdir().unwrap();
-        assert_eq!(Library::load(&dir.path().join("none.json")).unwrap(), Library::default());
+        assert_eq!(
+            Library::load(&dir.path().join("none.json")).unwrap(),
+            Library::default()
+        );
     }
 
     #[test]
@@ -314,7 +365,10 @@ mod tests {
     fn account_splits_and_joins_the_domain() {
         let mut c = Connection::new("a", "b");
         c.set_account("CORP\\admin");
-        assert_eq!((c.domain.as_deref(), c.username.as_str()), (Some("CORP"), "admin"));
+        assert_eq!(
+            (c.domain.as_deref(), c.username.as_str()),
+            (Some("CORP"), "admin")
+        );
         assert_eq!(c.account(), "CORP\\admin");
         c.set_account(" local ");
         assert_eq!((c.domain.as_deref(), c.account().as_str()), (None, "local"));

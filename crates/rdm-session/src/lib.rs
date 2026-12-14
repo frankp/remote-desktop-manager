@@ -48,7 +48,12 @@ impl Rect {
         let y = self.y.min(other.y);
         let right = (self.x + self.width).max(other.x + other.width);
         let bottom = (self.y + self.height).max(other.y + other.height);
-        Rect { x, y, width: right - x, height: bottom - y }
+        Rect {
+            x,
+            y,
+            width: right - x,
+            height: bottom - y,
+        }
     }
 }
 
@@ -63,7 +68,12 @@ impl FrameBuffer {
             height,
             data: vec![0; (width * height * 4) as usize],
             generation: 0,
-            damage: vec![Rect { x: 0, y: 0, width, height }],
+            damage: vec![Rect {
+                x: 0,
+                y: 0,
+                width,
+                height,
+            }],
         }
     }
 
@@ -102,14 +112,27 @@ pub struct CertificateInfo {
 pub enum SessionEvent {
     Connecting,
     /// The certificate is not trusted by the OS. Reply `true` to continue.
-    CertificatePrompt { info: CertificateInfo, reply: flume::Sender<bool> },
-    Connected { width: u32, height: u32 },
-    Disconnected { reason: String },
+    CertificatePrompt {
+        info: CertificateInfo,
+        reply: flume::Sender<bool>,
+    },
+    Connected {
+        width: u32,
+        height: u32,
+    },
+    Disconnected {
+        reason: String,
+    },
     /// The session could not start or broke. `lost` is true when the network connection
     /// failed (unreachable, reset, timed out), where trying again may help.
-    Failed { error: String, lost: bool },
+    Failed {
+        error: String,
+        lost: bool,
+    },
     /// Text was copied on the remote computer; put it on this computer's clipboard.
-    RemoteClipboard { text: String },
+    RemoteClipboard {
+        text: String,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -121,13 +144,28 @@ pub enum MouseButton {
 
 #[derive(Clone, Copy, Debug)]
 pub enum InputEvent {
-    MouseMove { x: u16, y: u16 },
-    MouseButton { button: MouseButton, pressed: bool },
+    MouseMove {
+        x: u16,
+        y: u16,
+    },
+    MouseButton {
+        button: MouseButton,
+        pressed: bool,
+    },
     /// Positive is up / right, in wheel units (120 per notch).
-    Wheel { vertical: bool, delta: i16 },
+    Wheel {
+        vertical: bool,
+        delta: i16,
+    },
     /// PC/AT set 1 scancode; extended keys carry the 0xE000 prefix.
-    Key { scancode: u16, pressed: bool },
-    Unicode { ch: char, pressed: bool },
+    Key {
+        scancode: u16,
+        pressed: bool,
+    },
+    Unicode {
+        ch: char,
+        pressed: bool,
+    },
 }
 
 #[derive(Debug)]
@@ -138,7 +176,11 @@ pub enum SessionCommand {
     /// This computer's clipboard now holds this text; offer it to the remote computer.
     LocalClipboard(String),
     /// Asks the server to change the desktop size (remote pixels). Servers may ignore it.
-    Resize { width: u16, height: u16, scale_percent: u32 },
+    Resize {
+        width: u16,
+        height: u16,
+        scale_percent: u32,
+    },
     Disconnect,
 }
 
@@ -179,8 +221,18 @@ pub fn session_pair(width: u32, height: u32) -> (SessionHandle, SessionBackend) 
     let (command_tx, command_rx) = flume::unbounded();
     let frame = Arc::new(Mutex::new(FrameBuffer::new(width, height)));
     (
-        SessionHandle { events: event_rx, frame_dirty: dirty_rx, frame: frame.clone(), commands: command_tx },
-        SessionBackend { events: event_tx, frame_dirty: dirty_tx, frame, commands: command_rx },
+        SessionHandle {
+            events: event_rx,
+            frame_dirty: dirty_rx,
+            frame: frame.clone(),
+            commands: command_tx,
+        },
+        SessionBackend {
+            events: event_tx,
+            frame_dirty: dirty_tx,
+            frame,
+            commands: command_rx,
+        },
     )
 }
 
@@ -191,11 +243,37 @@ mod tests {
     #[test]
     fn a_new_frame_is_all_damaged_and_taking_damage_clears_it() {
         let mut frame = FrameBuffer::new(10, 8);
-        assert_eq!(frame.take_damage(), [Rect { x: 0, y: 0, width: 10, height: 8 }]);
+        assert_eq!(
+            frame.take_damage(),
+            [Rect {
+                x: 0,
+                y: 0,
+                width: 10,
+                height: 8
+            }]
+        );
         assert!(frame.take_damage().is_empty());
-        frame.mark_damaged(Rect { x: 1, y: 2, width: 3, height: 4 });
-        frame.mark_damaged(Rect { x: 5, y: 5, width: 0, height: 4 });
-        assert_eq!(frame.take_damage(), [Rect { x: 1, y: 2, width: 3, height: 4 }]);
+        frame.mark_damaged(Rect {
+            x: 1,
+            y: 2,
+            width: 3,
+            height: 4,
+        });
+        frame.mark_damaged(Rect {
+            x: 5,
+            y: 5,
+            width: 0,
+            height: 4,
+        });
+        assert_eq!(
+            frame.take_damage(),
+            [Rect {
+                x: 1,
+                y: 2,
+                width: 3,
+                height: 4
+            }]
+        );
     }
 
     #[test]
@@ -203,9 +281,22 @@ mod tests {
         let mut frame = FrameBuffer::new(1000, 1000);
         frame.take_damage();
         for i in 0..MAX_DAMAGE_RECTS as u32 + 1 {
-            frame.mark_damaged(Rect { x: i, y: 2 * i, width: 1, height: 1 });
+            frame.mark_damaged(Rect {
+                x: i,
+                y: 2 * i,
+                width: 1,
+                height: 1,
+            });
         }
         let last = MAX_DAMAGE_RECTS as u32;
-        assert_eq!(frame.take_damage(), [Rect { x: 0, y: 0, width: last + 1, height: 2 * last + 1 }]);
+        assert_eq!(
+            frame.take_damage(),
+            [Rect {
+                x: 0,
+                y: 0,
+                width: last + 1,
+                height: 2 * last + 1
+            }]
+        );
     }
 }

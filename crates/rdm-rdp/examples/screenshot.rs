@@ -7,10 +7,18 @@ use std::time::Duration;
 use rdm_session::{ConnectParams, SessionEvent};
 
 fn main() -> anyhow::Result<()> {
-    tracing_subscriber::fmt().with_env_filter("warn,rdm_rdp=debug").init();
+    tracing_subscriber::fmt()
+        .with_env_filter("warn,rdm_rdp=debug")
+        .init();
     let args: Vec<String> = std::env::args().collect();
-    anyhow::ensure!(args.len() >= 4, "usage: screenshot <host> <port> <user> [out.png]");
-    let out = args.get(4).cloned().unwrap_or_else(|| "screenshot.png".to_owned());
+    anyhow::ensure!(
+        args.len() >= 4,
+        "usage: screenshot <host> <port> <user> [out.png]"
+    );
+    let out = args
+        .get(4)
+        .cloned()
+        .unwrap_or_else(|| "screenshot.png".to_owned());
     let params = ConnectParams {
         clipboard: false,
         host: args[1].clone(),
@@ -33,7 +41,10 @@ fn main() -> anyhow::Result<()> {
         while let Ok(event) = session.events.try_recv() {
             match event {
                 SessionEvent::CertificatePrompt { info, reply } => {
-                    println!("untrusted certificate for {}: {}", info.host, info.fingerprint);
+                    println!(
+                        "untrusted certificate for {}: {}",
+                        info.host, info.fingerprint
+                    );
                     let _ = reply.send(true);
                 }
                 SessionEvent::Connected { width, height } => {

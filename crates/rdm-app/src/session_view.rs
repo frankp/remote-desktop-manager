@@ -10,7 +10,8 @@ use gpui_kit::component::{ActiveTheme as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use rdm_session::{
-    CertificateInfo, InputEvent, MouseButton as RemoteButton, SessionCommand, SessionEvent, SessionHandle,
+    CertificateInfo, InputEvent, MouseButton as RemoteButton, SessionCommand, SessionEvent,
+    SessionHandle,
 };
 
 use crate::cursor;
@@ -28,7 +29,9 @@ pub enum Status {
     Connecting,
     Connected,
     /// The network dropped; trying again. `attempt` counts from 1.
-    Reconnecting { attempt: u32 },
+    Reconnecting {
+        attempt: u32,
+    },
     Ended(String),
 }
 
@@ -100,7 +103,11 @@ pub struct SessionView {
 
 /// Debug builds only: stands in for the OS clipboard, so automated runs leave the real one alone.
 fn test_clipboard() -> Option<String> {
-    if cfg!(debug_assertions) { std::env::var("RDM_TEST_CLIPBOARD").ok() } else { None }
+    if cfg!(debug_assertions) {
+        std::env::var("RDM_TEST_CLIPBOARD").ok()
+    } else {
+        None
+    }
 }
 
 impl SessionView {
@@ -136,7 +143,9 @@ impl SessionView {
         // Follow the window: once its size has been stable for a moment, ask for a matching desktop.
         cx.spawn(async move |this, cx| {
             for tick in 0u64.. {
-                cx.background_executor().timer(Duration::from_millis(300)).await;
+                cx.background_executor()
+                    .timer(Duration::from_millis(300))
+                    .await;
                 let alive = this.update(cx, |this, cx| {
                     this.follow_view_size();
                     // Also notice text copied in another app while the session kept focus.
@@ -211,7 +220,9 @@ impl SessionView {
                     break;
                 }
                 // Coalesce bursts of damage into at most ~120 uploads a second.
-                cx.background_executor().timer(Duration::from_millis(8)).await;
+                cx.background_executor()
+                    .timer(Duration::from_millis(8))
+                    .await;
             }
         })
         .detach();
@@ -224,7 +235,8 @@ impl SessionView {
             _ => 1,
         };
         if attempt > RECONNECT_ATTEMPTS {
-            self.status = Status::Ended("The connection was lost and could not be restored.".into());
+            self.status =
+                Status::Ended("The connection was lost and could not be restored.".into());
             return;
         }
         tracing::info!(attempt, "connection lost, reconnecting");
@@ -232,9 +244,12 @@ impl SessionView {
         self.release_input();
         let generation = self.generation;
         cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(reconnect_delay(attempt)).await;
+            cx.background_executor()
+                .timer(reconnect_delay(attempt))
+                .await;
             this.update(cx, |this, cx| {
-                let still_waiting = matches!(this.status, Status::Reconnecting { attempt: a } if a == attempt);
+                let still_waiting =
+                    matches!(this.status, Status::Reconnecting { attempt: a } if a == attempt);
                 if this.generation == generation && still_waiting {
                     this.reconnect_now(cx);
                 }
@@ -245,13 +260,21 @@ impl SessionView {
     }
 
     fn reconnect_now(&mut self, cx: &mut Context<Self>) {
-        let Some(reconnect) = self.reconnect.clone() else { return };
+        let Some(reconnect) = self.reconnect.clone() else {
+            return;
+        };
         // Match the view as it is now if the desktop follows the window; otherwise keep the size.
         let (view_width, view_height, _) = self.view_pixels.get();
         let (width, height) = if self.follow_window && view_width > 0 {
-            (view_width.clamp(640, 8192) & !1, view_height.clamp(480, 8192) & !1)
+            (
+                view_width.clamp(640, 8192) & !1,
+                view_height.clamp(480, 8192) & !1,
+            )
         } else {
-            (self.remote_size.width.max(640), self.remote_size.height.max(480))
+            (
+                self.remote_size.width.max(640),
+                self.remote_size.height.max(480),
+            )
         };
         self.session.disconnect();
         self.session = Arc::new(reconnect(width as u16, height as u16));
@@ -314,7 +337,10 @@ impl SessionView {
             }
             SessionEvent::RemoteClipboard { text } => {
                 if test_clipboard().is_some() {
-                    tracing::info!(text, "remote clipboard (test mode, not written to the OS clipboard)");
+                    tracing::info!(
+                        text,
+                        "remote clipboard (test mode, not written to the OS clipboard)"
+                    );
                 } else if self.share_clipboard {
                     cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
                     self.last_clipboard = Some(text);
@@ -348,8 +374,15 @@ impl SessionView {
             self.stale.extend(old.into_images());
         }
         // A new grid has no pictures yet, so every tile is needed whatever the damage says.
-        let everything = [rdm_session::Rect { x: 0, y: 0, width: frame.width, height: frame.height }];
-        let touched = self.tiles.touched(if resized { &everything } else { &damage });
+        let everything = [rdm_session::Rect {
+            x: 0,
+            y: 0,
+            width: frame.width,
+            height: frame.height,
+        }];
+        let touched = self
+            .tiles
+            .touched(if resized { &everything } else { &damage });
         let mut bytes = 0;
         for index in &touched {
             let (old, copied) = self.tiles.refresh(*index, &frame);
@@ -386,7 +419,9 @@ impl SessionView {
             let _ = reply.send(trust);
             if trust {
                 self.trusted_fingerprint = Some(info.fingerprint.clone());
-                cx.emit(CertificateTrusted { fingerprint: info.fingerprint });
+                cx.emit(CertificateTrusted {
+                    fingerprint: info.fingerprint,
+                });
             }
         }
         cx.notify();
@@ -419,7 +454,8 @@ impl SessionView {
             _ => return,
         };
         self.mouse_move(position);
-        self.session.input(InputEvent::MouseButton { button, pressed });
+        self.session
+            .input(InputEvent::MouseButton { button, pressed });
     }
 
     /// Sends the secure attention sequence, which the local OS would otherwise intercept.
@@ -465,7 +501,9 @@ impl SessionView {
         if !self.share_clipboard || matches!(self.status, Status::Ended(_)) {
             return;
         }
-        let Some(text) = test_clipboard().or_else(|| cx.read_from_clipboard().and_then(|item| item.text())) else {
+        let Some(text) =
+            test_clipboard().or_else(|| cx.read_from_clipboard().and_then(|item| item.text()))
+        else {
             return;
         };
         if self.last_clipboard.as_deref() != Some(text.as_str()) {
@@ -485,7 +523,10 @@ impl SessionView {
             let scancode = keymap::platform_combo_scancode();
             // Already held for real: nothing to press, and nothing to release later.
             if !(scancode == keymap::LEFT_CONTROL && self.modifiers.control) {
-                self.session.input(InputEvent::Key { scancode, pressed: true });
+                self.session.input(InputEvent::Key {
+                    scancode,
+                    pressed: true,
+                });
             }
             self.platform_sent = Some(scancode);
         }
@@ -507,24 +548,40 @@ impl SessionView {
             (before.alt, now.alt, keymap::LEFT_ALT),
         ] {
             if was != is {
-                self.session.input(InputEvent::Key { scancode, pressed: is });
+                self.session.input(InputEvent::Key {
+                    scancode,
+                    pressed: is,
+                });
             }
         }
         if before.platform && !now.platform {
             match self.platform_sent.take() {
                 // Released on its own: send it as a tap (opens the Start menu, as on a PC keyboard).
                 None => {
-                    self.session.input(InputEvent::Key { scancode: keymap::LEFT_META, pressed: true });
-                    self.session.input(InputEvent::Key { scancode: keymap::LEFT_META, pressed: false });
+                    self.session.input(InputEvent::Key {
+                        scancode: keymap::LEFT_META,
+                        pressed: true,
+                    });
+                    self.session.input(InputEvent::Key {
+                        scancode: keymap::LEFT_META,
+                        pressed: false,
+                    });
                 }
                 Some(scancode) if scancode == keymap::LEFT_CONTROL && now.control => {}
-                Some(scancode) => self.session.input(InputEvent::Key { scancode, pressed: false }),
+                Some(scancode) => self.session.input(InputEvent::Key {
+                    scancode,
+                    pressed: false,
+                }),
             }
         }
         self.modifiers = now;
     }
 
-    fn render_certificate(&self, info: &CertificateInfo, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_certificate(
+        &self,
+        info: &CertificateInfo,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let theme = cx.theme();
         div()
             .absolute()
@@ -629,33 +686,49 @@ impl Render for SessionView {
                 this.update_cursor();
                 cx.notify();
             }))
-            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, _| this.mouse_move(event.position)))
+            .on_mouse_move(
+                cx.listener(|this, event: &MouseMoveEvent, _, _| this.mouse_move(event.position)),
+            )
             .on_any_mouse_down(cx.listener(|this, event: &MouseDownEvent, window, cx| {
                 window.focus(&this.focus, cx);
                 this.mouse_button(event.button, event.position, true);
             }))
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|this, event: &MouseUpEvent, _, _| this.mouse_button(event.button, event.position, false)),
+                cx.listener(|this, event: &MouseUpEvent, _, _| {
+                    this.mouse_button(event.button, event.position, false)
+                }),
             )
             .on_mouse_up(
                 MouseButton::Right,
-                cx.listener(|this, event: &MouseUpEvent, _, _| this.mouse_button(event.button, event.position, false)),
+                cx.listener(|this, event: &MouseUpEvent, _, _| {
+                    this.mouse_button(event.button, event.position, false)
+                }),
             )
             .on_mouse_up(
                 MouseButton::Middle,
-                cx.listener(|this, event: &MouseUpEvent, _, _| this.mouse_button(event.button, event.position, false)),
+                cx.listener(|this, event: &MouseUpEvent, _, _| {
+                    this.mouse_button(event.button, event.position, false)
+                }),
             )
             .on_scroll(cx.listener(|this, event: &ScrollEvent, _, _| {
                 let (dx, dy) = match event.delta {
                     ScrollDelta::Lines(lines) => (lines.x * 120., lines.y * 120.),
-                    ScrollDelta::Pixels(pixels) => (f32::from(pixels.x) * 3., f32::from(pixels.y) * 3.),
+                    ScrollDelta::Pixels(pixels) => {
+                        (f32::from(pixels.x) * 3., f32::from(pixels.y) * 3.)
+                    }
                 };
                 if dy != 0. {
-                    this.session.input(InputEvent::Wheel { vertical: true, delta: dy.clamp(-1200., 1200.) as i16 });
+                    this.session.input(InputEvent::Wheel {
+                        vertical: true,
+                        delta: dy.clamp(-1200., 1200.) as i16,
+                    });
                 }
                 if dx != 0. {
-                    this.session.input(InputEvent::Wheel { vertical: false, delta: dx.clamp(-1200., 1200.) as i16 });
+                    this.session.input(InputEvent::Wheel {
+                        vertical: false,
+                        delta: dx.clamp(-1200., 1200.) as i16,
+                    });
                 }
             }))
             .child(
@@ -682,16 +755,33 @@ impl Render for SessionView {
                         let fitted = size(px(rw * scale), px(rh * scale));
                         // Edges land on whole device pixels so neighbouring tiles meet without seams.
                         let snap = |logical: f32| (logical * device_scale).round() / device_scale;
-                        let left = snap(f32::from(bounds.origin.x + (bounds.size.width - fitted.width) / 2.));
-                        let top = snap(f32::from(bounds.origin.y + (bounds.size.height - fitted.height) / 2.));
-                        painted.set(Bounds { origin: point(px(left), px(top)), size: fitted });
+                        let left = snap(f32::from(
+                            bounds.origin.x + (bounds.size.width - fitted.width) / 2.,
+                        ));
+                        let top = snap(f32::from(
+                            bounds.origin.y + (bounds.size.height - fitted.height) / 2.,
+                        ));
+                        painted.set(Bounds {
+                            origin: point(px(left), px(top)),
+                            size: fitted,
+                        });
                         for (rect, image) in pictures {
                             let x0 = snap(left + rect.x as f32 * scale);
                             let y0 = snap(top + rect.y as f32 * scale);
                             let x1 = snap(left + (rect.x + rect.width) as f32 * scale);
                             let y1 = snap(top + (rect.y + rect.height) as f32 * scale);
-                            let target = Bounds { origin: point(px(x0), px(y0)), size: size(px(x1 - x0), px(y1 - y0)) };
-                            let _ = window.paint_image(target, target, Corners::default(), image, 0, false);
+                            let target = Bounds {
+                                origin: point(px(x0), px(y0)),
+                                size: size(px(x1 - x0), px(y1 - y0)),
+                            };
+                            let _ = window.paint_image(
+                                target,
+                                target,
+                                Corners::default(),
+                                image,
+                                0,
+                                false,
+                            );
                         }
                     },
                 )
@@ -705,14 +795,17 @@ impl Render for SessionView {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .when(dim, |el| el.bg(rgb(0x0a0c10).opacity(0.7)).text_color(rgb(0xe6e8ee)))
+                        .when(dim, |el| {
+                            el.bg(rgb(0x0a0c10).opacity(0.7)).text_color(rgb(0xe6e8ee))
+                        })
                         .when(!dim, |el| el.text_color(rgb(0x9aa3b5)))
                         .child(div().max_w(px(560.)).text_center().child(message)),
                 )
             })
-            .when_some(self.certificate.as_ref().map(|(info, _)| info.clone()), |el, info| {
-                el.child(self.render_certificate(&info, cx))
-            })
+            .when_some(
+                self.certificate.as_ref().map(|(info, _)| info.clone()),
+                |el, info| el.child(self.render_certificate(&info, cx)),
+            )
     }
 }
 

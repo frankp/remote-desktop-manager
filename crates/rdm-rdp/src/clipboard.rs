@@ -9,8 +9,9 @@ use std::sync::mpsc;
 use anyhow::{Context as _, Result};
 use ironrdp_cliprdr::backend::CliprdrBackend;
 use ironrdp_cliprdr::pdu::{
-    ClipboardFormat, ClipboardFormatId, ClipboardGeneralCapabilityFlags, FileContentsRequest, FileContentsResponse,
-    FormatDataRequest, FormatDataResponse, LockDataId, OwnedFormatDataResponse,
+    ClipboardFormat, ClipboardFormatId, ClipboardGeneralCapabilityFlags, FileContentsRequest,
+    FileContentsResponse, FormatDataRequest, FormatDataResponse, LockDataId,
+    OwnedFormatDataResponse,
 };
 use ironrdp_cliprdr::{CliprdrClient, CliprdrSvcMessages};
 use ironrdp_session::ActiveStage;
@@ -55,10 +56,16 @@ impl CliprdrBackend for Backend {
         let _ = self.happened.send(Happened::FormatListWanted);
     }
 
-    fn on_process_negotiated_capabilities(&mut self, _capabilities: ClipboardGeneralCapabilityFlags) {}
+    fn on_process_negotiated_capabilities(
+        &mut self,
+        _capabilities: ClipboardGeneralCapabilityFlags,
+    ) {
+    }
 
     fn on_remote_copy(&mut self, available_formats: &[ClipboardFormat]) {
-        let has_text = available_formats.iter().any(|format| format.id == ClipboardFormatId::CF_UNICODETEXT);
+        let has_text = available_formats
+            .iter()
+            .any(|format| format.id == ClipboardFormatId::CF_UNICODETEXT);
         let _ = self.happened.send(Happened::RemoteCopied(has_text));
     }
 
@@ -91,7 +98,13 @@ pub(crate) struct Clipboard {
 pub(crate) fn channel() -> (CliprdrClient, Clipboard) {
     let (sender, receiver) = mpsc::channel();
     let processor = CliprdrClient::new(Box::new(Backend { happened: sender }));
-    (processor, Clipboard { happened: receiver, local_text: None })
+    (
+        processor,
+        Clipboard {
+            happened: receiver,
+            local_text: None,
+        },
+    )
 }
 
 impl Clipboard {
@@ -101,40 +114,65 @@ impl Clipboard {
     }
 
     /// Remembers new local text; returns the format list to send when the channel is up.
-    pub(crate) fn set_local_text(&mut self, stage: &mut ActiveStage, text: String) -> Result<Option<Vec<u8>>> {
+    pub(crate) fn set_local_text(
+        &mut self,
+        stage: &mut ActiveStage,
+        text: String,
+    ) -> Result<Option<Vec<u8>>> {
         self.local_text = Some(text);
-        let Some(channel) = stage.get_svc_processor_mut::<CliprdrClient>() else { return Ok(None) };
+        let Some(channel) = stage.get_svc_processor_mut::<CliprdrClient>() else {
+            return Ok(None);
+        };
         if !channel.is_ready() {
             // The list goes out when the channel asks for it during start-up.
             return Ok(None);
         }
-        let messages = channel.initiate_copy(&self.formats()).context("could not offer the clipboard")?;
+        let messages = channel
+            .initiate_copy(&self.formats())
+            .context("could not offer the clipboard")?;
         encode(stage, messages).map(Some)
     }
 
     /// Answers one queued event. Returns bytes to send to the server, and text copied on the
     /// remote computer for the local clipboard.
-    pub(crate) fn handle(&mut self, stage: &mut ActiveStage, happened: Happened) -> Result<(Option<Vec<u8>>, Option<String>)> {
+    pub(crate) fn handle(
+        &mut self,
+        stage: &mut ActiveStage,
+        happened: Happened,
+    ) -> Result<(Option<Vec<u8>>, Option<String>)> {
         let formats = self.formats();
         let response = match &happened {
-            Happened::DataWanted(format) => match (&self.local_text, *format == ClipboardFormatId::CF_UNICODETEXT) {
+            Happened::DataWanted(format) => match (
+                &self.local_text,
+                *format == ClipboardFormatId::CF_UNICODETEXT,
+            ) {
                 (Some(text), true) => OwnedFormatDataResponse::new_data(encode_text(text)),
                 _ => OwnedFormatDataResponse::new_error(),
             },
             _ => OwnedFormatDataResponse::new_error(),
         };
-        let Some(channel) = stage.get_svc_processor_mut::<CliprdrClient>() else { return Ok((None, None)) };
+        let Some(channel) = stage.get_svc_processor_mut::<CliprdrClient>() else {
+            return Ok((None, None));
+        };
         let messages = match happened {
-            Happened::FormatListWanted => channel.initiate_copy(&formats).context("could not offer the clipboard")?,
+            Happened::FormatListWanted => channel
+                .initiate_copy(&formats)
+                .context("could not offer the clipboard")?,
             // Local text that arrived during start-up has not been offered yet.
-            Happened::Ready if !formats.is_empty() => channel.initiate_copy(&formats).context("could not offer the clipboard")?,
+            Happened::Ready if !formats.is_empty() => channel
+                .initiate_copy(&formats)
+                .context("could not offer the clipboard")?,
             Happened::Ready => return Ok((None, None)),
             Happened::RemoteCopied(true) => {
                 // Fetch at once, so the text is ready on this computer's clipboard to paste anywhere.
-                channel.initiate_paste(ClipboardFormatId::CF_UNICODETEXT).context("could not read the remote clipboard")?
+                channel
+                    .initiate_paste(ClipboardFormatId::CF_UNICODETEXT)
+                    .context("could not read the remote clipboard")?
             }
             Happened::RemoteCopied(false) => return Ok((None, None)),
-            Happened::DataWanted(_) => channel.submit_format_data(response).context("could not send the clipboard")?,
+            Happened::DataWanted(_) => channel
+                .submit_format_data(response)
+                .context("could not send the clipboard")?,
             Happened::RemoteText(text) => return Ok((None, text)),
         };
         Ok((Some(encode(stage, messages)?), None))
@@ -148,20 +186,32 @@ impl Clipboard {
     }
 }
 
-fn encode(stage: &ActiveStage, messages: CliprdrSvcMessages<ironrdp_cliprdr::Client>) -> Result<Vec<u8>> {
-    stage.process_svc_processor_messages(messages).context("could not encode clipboard data")
+fn encode(
+    stage: &ActiveStage,
+    messages: CliprdrSvcMessages<ironrdp_cliprdr::Client>,
+) -> Result<Vec<u8>> {
+    stage
+        .process_svc_processor_messages(messages)
+        .context("could not encode clipboard data")
 }
 
 /// Text for Windows: UTF-16LE with CRLF line ends and a terminating NUL.
 pub(crate) fn encode_text(text: &str) -> Vec<u8> {
     let normalized = text.replace("\r\n", "\n").replace('\n', "\r\n");
-    normalized.encode_utf16().chain(std::iter::once(0)).flat_map(u16::to_le_bytes).collect()
+    normalized
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .flat_map(u16::to_le_bytes)
+        .collect()
 }
 
 /// Text from Windows: UTF-16LE up to the first NUL, with LF line ends.
 pub(crate) fn decode_text(bytes: &[u8]) -> String {
-    let units: Vec<u16> =
-        bytes.chunks_exact(2).map(|pair| u16::from_le_bytes([pair[0], pair[1]])).take_while(|&unit| unit != 0).collect();
+    let units: Vec<u16> = bytes
+        .chunks_exact(2)
+        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+        .take_while(|&unit| unit != 0)
+        .collect();
     String::from_utf16_lossy(&units).replace("\r\n", "\n")
 }
 

@@ -109,7 +109,11 @@ fn light() -> Colors {
 
 /// The palette for the mode that is active now.
 pub fn colors(cx: &App) -> Colors {
-    if cx.theme().mode.is_dark() { dark() } else { light() }
+    if cx.theme().mode.is_dark() {
+        dark()
+    } else {
+        light()
+    }
 }
 
 /// Registers the bundled fonts. Call once at startup.
@@ -119,7 +123,9 @@ pub fn load_fonts(cx: &mut App) {
         Cow::Borrowed(include_bytes!("../assets/fonts/JetBrainsMono.ttf")),
     ];
     if let Err(error) = cx.text_system().add_fonts(fonts) {
-        tracing::warn!("bundled fonts could not be loaded, falling back to system fonts: {error:#}");
+        tracing::warn!(
+            "bundled fonts could not be loaded, falling back to system fonts: {error:#}"
+        );
     }
 }
 

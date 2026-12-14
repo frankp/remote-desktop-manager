@@ -27,9 +27,15 @@ actions!(rdm, [QuickConnect, ToggleFullScreen]);
 
 /// App-wide shortcuts: Cmd on macOS, Ctrl elsewhere.
 pub fn bind_keys(cx: &mut App) {
-    let (quick_connect, full_screen) =
-        if cfg!(target_os = "macos") { ("cmd-k", "cmd-ctrl-f") } else { ("ctrl-k", "ctrl-alt-enter") };
-    cx.bind_keys([KeyBinding::new(quick_connect, QuickConnect, None), KeyBinding::new(full_screen, ToggleFullScreen, None)]);
+    let (quick_connect, full_screen) = if cfg!(target_os = "macos") {
+        ("cmd-k", "cmd-ctrl-f")
+    } else {
+        ("ctrl-k", "ctrl-alt-enter")
+    };
+    cx.bind_keys([
+        KeyBinding::new(quick_connect, QuickConnect, None),
+        KeyBinding::new(full_screen, ToggleFullScreen, None),
+    ]);
 }
 
 /// What choosing a row in the quick-connect palette does.
@@ -54,7 +60,9 @@ fn parse_endpoint(text: &str) -> Option<(String, u16)> {
         return None;
     }
     match text.rsplit_once(':') {
-        Some((host, port)) if !host.is_empty() && !host.contains(':') => Some((host.to_owned(), port.parse().ok()?)),
+        Some((host, port)) if !host.is_empty() && !host.contains(':') => {
+            Some((host.to_owned(), port.parse().ok()?))
+        }
         Some(_) => None,
         None => Some((text.to_owned(), 3389)),
     }
@@ -67,16 +75,29 @@ fn palette_items(library: &Library, query: &str) -> Vec<PaletteItem> {
     let mut matches: Vec<&Connection> = library
         .connections
         .iter()
-        .filter(|c| needle.is_empty() || c.name.to_lowercase().contains(&needle) || c.host.to_lowercase().contains(&needle))
+        .filter(|c| {
+            needle.is_empty()
+                || c.name.to_lowercase().contains(&needle)
+                || c.host.to_lowercase().contains(&needle)
+        })
         .collect();
     // Names that start with the query first, then alphabetical.
-    matches.sort_by_key(|c| (!c.name.to_lowercase().starts_with(&needle), c.name.to_lowercase()));
+    matches.sort_by_key(|c| {
+        (
+            !c.name.to_lowercase().starts_with(&needle),
+            c.name.to_lowercase(),
+        )
+    });
     let mut items: Vec<PaletteItem> = matches
         .into_iter()
         .take(8)
         .map(|c| PaletteItem {
             label: c.name.clone(),
-            detail: if c.group.is_empty() { c.endpoint() } else { format!("{} · {}", c.endpoint(), c.group) },
+            detail: if c.group.is_empty() {
+                c.endpoint()
+            } else {
+                format!("{} · {}", c.endpoint(), c.group)
+            },
             action: PaletteAction::Open(c.id.clone()),
         })
         .collect();
@@ -115,9 +136,14 @@ struct GroupView {
 /// Whether a connection matches the filter text (already lower-cased).
 fn matches_filter(connection: &Connection, needle: &str) -> bool {
     needle.is_empty()
-        || [&connection.name, &connection.host, &connection.username, &connection.group]
-            .iter()
-            .any(|field| field.to_lowercase().contains(needle))
+        || [
+            &connection.name,
+            &connection.host,
+            &connection.username,
+            &connection.group,
+        ]
+        .iter()
+        .any(|field| field.to_lowercase().contains(needle))
 }
 
 /// Groups for the sidebar: only those with a match, and all expanded while filtering so
@@ -128,12 +154,20 @@ fn group_views(library: &Library, filter: &str) -> Vec<GroupView> {
         .grouped()
         .into_iter()
         .filter_map(|(key, items)| {
-            let connections: Vec<Connection> = items.into_iter().filter(|c| matches_filter(c, &needle)).cloned().collect();
+            let connections: Vec<Connection> = items
+                .into_iter()
+                .filter(|c| matches_filter(c, &needle))
+                .cloned()
+                .collect();
             if connections.is_empty() {
                 return None;
             }
             Some(GroupView {
-                title: if key.is_empty() { "Ungrouped".to_owned() } else { key.clone() },
+                title: if key.is_empty() {
+                    "Ungrouped".to_owned()
+                } else {
+                    key.clone()
+                },
                 expanded: !needle.is_empty() || !library.collapsed_groups.contains(&key),
                 key,
                 connections,
@@ -228,9 +262,20 @@ pub struct RdmApp {
     test_full_screen: bool,
 }
 
-fn input(window: &mut Window, cx: &mut App, value: &str, placeholder: &'static str, masked: bool) -> Entity<InputState> {
+fn input(
+    window: &mut Window,
+    cx: &mut App,
+    value: &str,
+    placeholder: &'static str,
+    masked: bool,
+) -> Entity<InputState> {
     let value = value.to_owned();
-    cx.new(|cx| InputState::new(window, cx).default_value(value).placeholder(placeholder).masked(masked))
+    cx.new(|cx| {
+        InputState::new(window, cx)
+            .default_value(value)
+            .placeholder(placeholder)
+            .masked(masked)
+    })
 }
 
 fn dot(color: Hsla) -> Div {
@@ -242,7 +287,12 @@ fn icon(name: IconName, color: Hsla) -> Icon {
 }
 
 /// The app's button: compact, bordered, in one of three weights.
-fn button(id: impl Into<ElementId>, label: impl Into<SharedString>, kind: Kind, c: &Colors) -> Stateful<Div> {
+fn button(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    kind: Kind,
+    c: &Colors,
+) -> Stateful<Div> {
     let (background, border, text, hover) = match kind {
         Kind::Plain => (c.ctl, c.line2, c.text, c.sel2),
         Kind::Primary => (c.accent, c.accent, c.on_accent, c.accent_hover),
@@ -270,7 +320,11 @@ fn button(id: impl Into<ElementId>, label: impl Into<SharedString>, kind: Kind, 
 
 /// A small uppercase section heading.
 fn heading(text: &'static str, c: &Colors) -> Div {
-    div().text_size(px(11.)).font_weight(FontWeight::SEMIBOLD).text_color(c.mute).child(text)
+    div()
+        .text_size(px(11.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(c.mute)
+        .child(text)
 }
 
 fn field(label: &'static str, state: &Entity<InputState>, c: &Colors) -> Div {
@@ -318,7 +372,10 @@ impl RdmApp {
         let library_path = Library::default_path();
         let (library, notice) = match Library::load(&library_path) {
             Ok(library) => (library, None),
-            Err(error) => (Library::default(), Some(format!("Your connections could not be loaded: {error:#}"))),
+            Err(error) => (
+                Library::default(),
+                Some(format!("Your connections could not be loaded: {error:#}")),
+            ),
         };
         let load_failed = notice.is_some();
         let filter = input(window, cx, "", "Filter connections", false);
@@ -374,8 +431,17 @@ impl RdmApp {
     /// Debug builds only: drive the window from the environment, so automated runs need
     /// neither clicks nor the keychain.
     fn run_test_hooks(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let by_name = |this: &Self, name: &str| this.library.connections.iter().find(|c| c.name == name).cloned();
-        if let (Ok(name), Ok(password)) = (std::env::var("RDM_TEST_OPEN"), std::env::var("RDM_TEST_PASSWORD")) {
+        let by_name = |this: &Self, name: &str| {
+            this.library
+                .connections
+                .iter()
+                .find(|c| c.name == name)
+                .cloned()
+        };
+        if let (Ok(name), Ok(password)) = (
+            std::env::var("RDM_TEST_OPEN"),
+            std::env::var("RDM_TEST_PASSWORD"),
+        ) {
             if let Some(connection) = by_name(self, &name) {
                 self.start_session(&connection, password, window, cx);
             }
@@ -383,10 +449,15 @@ impl RdmApp {
         if let Ok(query) = std::env::var("RDM_TEST_PALETTE") {
             self.open_palette(window, cx);
             if let Some(palette) = &self.palette {
-                palette.query.update(cx, |state, cx| state.set_value(query, window, cx));
+                palette
+                    .query
+                    .update(cx, |state, cx| state.set_value(query, window, cx));
             }
         }
-        for step in std::env::var("RDM_TEST_VIEW").unwrap_or_default().split(';') {
+        for step in std::env::var("RDM_TEST_VIEW")
+            .unwrap_or_default()
+            .split(';')
+        {
             let (verb, argument) = step.split_once(':').unwrap_or((step, ""));
             let id = by_name(self, argument).map(|c| c.id);
             match (verb, id) {
@@ -396,7 +467,9 @@ impl RdmApp {
                 ("fullscreen" | "bar", _) => {
                     let bar = verb == "bar";
                     cx.spawn(async move |this, cx| {
-                        cx.background_executor().timer(std::time::Duration::from_secs(2)).await;
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_secs(2))
+                            .await;
                         this.update(cx, |this, cx| {
                             this.full_screen = true;
                             this.test_full_screen = true;
@@ -408,7 +481,9 @@ impl RdmApp {
                     .detach();
                 }
                 ("library", _) => self.show_library(window, cx),
-                ("filter", _) => self.filter.update(cx, |state, cx| state.set_value(argument.to_owned(), window, cx)),
+                ("filter", _) => self.filter.update(cx, |state, cx| {
+                    state.set_value(argument.to_owned(), window, cx)
+                }),
                 ("collapse", _) => self.toggle_group(argument, cx),
                 ("display" | "local" | "connection", _) => {
                     if let Some(editor) = self.editor.as_mut() {
@@ -448,7 +523,9 @@ impl RdmApp {
 
     /// A saved connection, or one opened from the palette without saving.
     fn connection(&self, id: &str) -> Option<&Connection> {
-        self.library.get(id).or_else(|| self.transient.iter().find(|c| c.id == id))
+        self.library
+            .get(id)
+            .or_else(|| self.transient.iter().find(|c| c.id == id))
     }
 
     fn filter_text(&self, cx: &App) -> String {
@@ -456,7 +533,10 @@ impl RdmApp {
     }
 
     fn live(&self, connection_id: &str, cx: &App) -> Live {
-        match self.tab_for(connection_id).map(|i| &self.tabs[i].view.read(cx).status) {
+        match self
+            .tab_for(connection_id)
+            .map(|i| &self.tabs[i].view.read(cx).status)
+        {
             Some(Status::Connected) => Live::Connected,
             Some(Status::Connecting | Status::Reconnecting { .. }) => Live::Connecting,
             _ => Live::Idle,
@@ -464,7 +544,10 @@ impl RdmApp {
     }
 
     fn has_dialog(&self) -> bool {
-        self.palette.is_some() || self.editor.is_some() || self.sign_in.is_some() || self.confirm_delete.is_some()
+        self.palette.is_some()
+            || self.editor.is_some()
+            || self.sign_in.is_some()
+            || self.confirm_delete.is_some()
     }
 
     /// Puts keyboard focus back on the session in front, or on the window itself.
@@ -491,23 +574,30 @@ impl RdmApp {
 
     fn open_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let query = input(window, cx, "", "Search or connect to a host", false);
-        cx.subscribe_in(&query, window, |this, _, event: &InputEvent, window, cx| match event {
-            InputEvent::Change => {
-                if let Some(palette) = this.palette.as_mut() {
-                    palette.highlighted = 0;
+        cx.subscribe_in(
+            &query,
+            window,
+            |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => {
+                    if let Some(palette) = this.palette.as_mut() {
+                        palette.highlighted = 0;
+                    }
+                    cx.notify();
                 }
-                cx.notify();
-            }
-            InputEvent::PressEnter { .. } => this.choose_highlighted(window, cx),
-            _ => {}
-        })
+                InputEvent::PressEnter { .. } => this.choose_highlighted(window, cx),
+                _ => {}
+            },
+        )
         .detach();
         let focus = query.read(cx).focus_handle(cx);
         window.focus(&focus, cx);
         self.editor = None;
         self.sign_in = None;
         self.confirm_delete = None;
-        self.palette = Some(Palette { query, highlighted: 0 });
+        self.palette = Some(Palette {
+            query,
+            highlighted: 0,
+        });
         cx.notify();
     }
 
@@ -521,7 +611,11 @@ impl RdmApp {
     fn move_highlight(&mut self, down: bool, cx: &mut Context<Self>) {
         let count = self.current_palette_items(cx).len();
         if let Some(palette) = self.palette.as_mut().filter(|_| count > 0) {
-            palette.highlighted = if down { (palette.highlighted + 1) % count } else { (palette.highlighted + count - 1) % count };
+            palette.highlighted = if down {
+                (palette.highlighted + 1) % count
+            } else {
+                (palette.highlighted + count - 1) % count
+            };
             cx.notify();
         }
     }
@@ -534,7 +628,12 @@ impl RdmApp {
         }
     }
 
-    fn run_palette_action(&mut self, action: PaletteAction, window: &mut Window, cx: &mut Context<Self>) {
+    fn run_palette_action(
+        &mut self,
+        action: PaletteAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.palette = None;
         self.restore_focus(window, cx);
         match action {
@@ -549,7 +648,9 @@ impl RdmApp {
             PaletteAction::New(name) => {
                 self.edit(None, window, cx);
                 if let Some(editor) = &self.editor {
-                    editor.name.update(cx, |state, cx| state.set_value(name, window, cx));
+                    editor
+                        .name
+                        .update(cx, |state, cx| state.set_value(name, window, cx));
                 }
             }
         }
@@ -559,7 +660,9 @@ impl RdmApp {
     // ---- Tabs and sessions ----
 
     fn tab_for(&self, connection_id: &str) -> Option<usize> {
-        self.tabs.iter().position(|tab| tab.connection_id == connection_id)
+        self.tabs
+            .iter()
+            .position(|tab| tab.connection_id == connection_id)
     }
 
     fn show_library(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -591,7 +694,9 @@ impl RdmApp {
             self.activate_tab(index, window, cx);
             return;
         }
-        let Some(connection) = self.connection(connection_id).cloned() else { return };
+        let Some(connection) = self.connection(connection_id).cloned() else {
+            return;
+        };
         let saved = match secrets::password(&connection.id) {
             Ok(saved) => saved,
             Err(error) => {
@@ -600,14 +705,24 @@ impl RdmApp {
             }
         };
         match saved {
-            Some(password) if !connection.username.is_empty() => self.start_session(&connection, password, window, cx),
+            Some(password) if !connection.username.is_empty() => {
+                self.start_session(&connection, password, window, cx)
+            }
             _ => self.ask_sign_in(connection_id, window, cx),
         }
     }
 
     fn ask_sign_in(&mut self, connection_id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(connection) = self.connection(connection_id).cloned() else { return };
-        let account = input(window, cx, &connection.account(), "User name, or DOMAIN\\user", false);
+        let Some(connection) = self.connection(connection_id).cloned() else {
+            return;
+        };
+        let account = input(
+            window,
+            cx,
+            &connection.account(),
+            "User name, or DOMAIN\\user",
+            false,
+        );
         let password = input(window, cx, "", "Password", true);
         for state in [&account, &password] {
             cx.subscribe_in(state, window, |this, _, event: &InputEvent, window, cx| {
@@ -617,13 +732,22 @@ impl RdmApp {
             })
             .detach();
         }
-        let first = if connection.username.is_empty() { &account } else { &password };
+        let first = if connection.username.is_empty() {
+            &account
+        } else {
+            &password
+        };
         let focus = first.read(cx).focus_handle(cx);
         window.focus(&focus, cx);
         self.selected = Some(connection.id.clone());
         self.editor = None;
         self.confirm_delete = None;
-        self.sign_in = Some(SignIn { connection_id: connection.id, account, password, save: false });
+        self.sign_in = Some(SignIn {
+            connection_id: connection.id,
+            account,
+            password,
+            save: false,
+        });
         cx.notify();
     }
 
@@ -634,8 +758,12 @@ impl RdmApp {
     }
 
     fn submit_sign_in(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(sign_in) = self.sign_in.take() else { return };
-        let Some(mut connection) = self.connection(&sign_in.connection_id).cloned() else { return };
+        let Some(sign_in) = self.sign_in.take() else {
+            return;
+        };
+        let Some(mut connection) = self.connection(&sign_in.connection_id).cloned() else {
+            return;
+        };
         let account = sign_in.account.read(cx).value().to_string();
         let password = sign_in.password.read(cx).value().to_string();
         connection.set_account(account.trim());
@@ -650,7 +778,13 @@ impl RdmApp {
         self.start_session(&connection, password, window, cx);
     }
 
-    fn start_session(&mut self, connection: &Connection, password: String, window: &mut Window, cx: &mut Context<Self>) {
+    fn start_session(
+        &mut self,
+        connection: &Connection,
+        password: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         // Ask for a desktop that fills the session area of the window as it is now, in device
         // pixels, so the picture is sharp on HiDPI displays.
         let scale = window.scale_factor().clamp(1., 3.);
@@ -661,11 +795,12 @@ impl RdmApp {
         let width = (logical_width * scale).min(8192.) as u16 & !1;
         let height = (logical_height * scale).min(8192.) as u16 & !1;
         // Debug builds only: start at the wrong size so the resize path can be exercised unattended.
-        let (width, height) = if cfg!(debug_assertions) && std::env::var_os("RDM_TEST_RESIZE").is_some() {
-            (1280, 800)
-        } else {
-            (width, height)
-        };
+        let (width, height) =
+            if cfg!(debug_assertions) && std::env::var_os("RDM_TEST_RESIZE").is_some() {
+                (1280, 800)
+            } else {
+                (width, height)
+            };
         let params = ConnectParams {
             host: connection.host.clone(),
             port: connection.port,
@@ -681,30 +816,58 @@ impl RdmApp {
         let reconnect: Option<Reconnect> = connection.auto_reconnect.then(|| {
             let params = params.clone();
             Rc::new(move |width, height| {
-                let params = ConnectParams { width, height, ..params.clone() };
+                let params = ConnectParams {
+                    width,
+                    height,
+                    ..params.clone()
+                };
                 rdm_rdp::connect(runtime().handle(), params)
             }) as Reconnect
         });
         let handle = rdm_rdp::connect(runtime().handle(), params);
-        let trusted = self.library.trusted_certificates.get(&connection.endpoint()).cloned();
+        let trusted = self
+            .library
+            .trusted_certificates
+            .get(&connection.endpoint())
+            .cloned();
         let title: SharedString = connection.name.clone().into();
         let follow_window = connection.resize_with_window;
         let share_clipboard = connection.share_clipboard;
-        let view =
-            cx.new(|cx| SessionView::new(title, handle, trusted, follow_window, share_clipboard, reconnect, window, cx));
+        let view = cx.new(|cx| {
+            SessionView::new(
+                title,
+                handle,
+                trusted,
+                follow_window,
+                share_clipboard,
+                reconnect,
+                window,
+                cx,
+            )
+        });
         cx.observe(&view, |_, _, cx| cx.notify()).detach();
         let endpoint = connection.endpoint();
         cx.subscribe(&view, move |this, _, event: &CertificateTrusted, cx| {
-            this.library.trusted_certificates.insert(endpoint.clone(), event.fingerprint.clone());
+            this.library
+                .trusted_certificates
+                .insert(endpoint.clone(), event.fingerprint.clone());
             this.save();
             cx.notify();
         })
         .detach();
-        if let Some(saved) = self.library.connections.iter_mut().find(|c| c.id == connection.id) {
+        if let Some(saved) = self
+            .library
+            .connections
+            .iter_mut()
+            .find(|c| c.id == connection.id)
+        {
             saved.last_connected = Some(rdm_core::now_timestamp());
             self.save();
         }
-        self.tabs.push(Tab { connection_id: connection.id.clone(), view });
+        self.tabs.push(Tab {
+            connection_id: connection.id.clone(),
+            view,
+        });
         self.selected = Some(connection.id.clone());
         self.editor = None;
         self.sign_in = None;
@@ -728,7 +891,9 @@ impl RdmApp {
         tab.view.read(cx).disconnect();
         self.active_tab = match self.active_tab {
             Some(active) if active > index => Some(active - 1),
-            Some(active) if active == index && !self.tabs.is_empty() => Some(active.min(self.tabs.len() - 1)),
+            Some(active) if active == index && !self.tabs.is_empty() => {
+                Some(active.min(self.tabs.len() - 1))
+            }
             Some(active) if active == index => None,
             other => other,
         };
@@ -761,14 +926,34 @@ impl RdmApp {
             port: input(window, cx, &c.port.to_string(), "3389", false),
             group: input(window, cx, &c.group, "For example Production", false),
             user: input(window, cx, &c.username, "User name", false),
-            domain: input(window, cx, c.domain.as_deref().unwrap_or_default(), "Optional", false),
-            password: input(window, cx, "", "Leave empty to keep the saved password", true),
+            domain: input(
+                window,
+                cx,
+                c.domain.as_deref().unwrap_or_default(),
+                "Optional",
+                false,
+            ),
+            password: input(
+                window,
+                cx,
+                "",
+                "Leave empty to keep the saved password",
+                true,
+            ),
             resize_with_window: c.resize_with_window,
             share_clipboard: c.share_clipboard,
             auto_reconnect: c.auto_reconnect,
             error: None,
         };
-        for state in [&editor.name, &editor.host, &editor.port, &editor.group, &editor.user, &editor.domain, &editor.password] {
+        for state in [
+            &editor.name,
+            &editor.host,
+            &editor.port,
+            &editor.group,
+            &editor.user,
+            &editor.domain,
+            &editor.password,
+        ] {
             cx.subscribe_in(state, window, |this, _, event: &InputEvent, window, cx| {
                 if matches!(event, InputEvent::PressEnter { .. }) {
                     this.save_editor(false, window, cx);
@@ -786,11 +971,17 @@ impl RdmApp {
     }
 
     fn save_editor(&mut self, connect: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(editor) = self.editor.as_mut() else { return };
+        let Some(editor) = self.editor.as_mut() else {
+            return;
+        };
         let text = |state: &Entity<InputState>, cx: &App| state.read(cx).value().trim().to_owned();
         let host = text(&editor.host, cx);
         let port = text(&editor.port, cx);
-        let Ok(port) = (if port.is_empty() { Ok(3389) } else { port.parse::<u16>() }) else {
+        let Ok(port) = (if port.is_empty() {
+            Ok(3389)
+        } else {
+            port.parse::<u16>()
+        }) else {
             editor.error = Some("Port must be a number from 1 to 65535.".into());
             editor.section = Section::General;
             cx.notify();
@@ -803,7 +994,11 @@ impl RdmApp {
             return;
         }
         let mut connection = match &editor.id {
-            Some(id) => self.library.get(id).cloned().unwrap_or_else(|| Connection::new("", "")),
+            Some(id) => self
+                .library
+                .get(id)
+                .cloned()
+                .unwrap_or_else(|| Connection::new("", "")),
             None => Connection::new("", ""),
         };
         let name = text(&editor.name, cx);
@@ -832,7 +1027,9 @@ impl RdmApp {
         // Apply the display choice to a session that is already open.
         if let Some(index) = self.tab_for(&id) {
             let follow = connection.resize_with_window;
-            self.tabs[index].view.update(cx, |view, _| view.set_follow_window(follow));
+            self.tabs[index]
+                .view
+                .update(cx, |view, _| view.set_follow_window(follow));
         }
         self.library.upsert(connection);
         self.save();
@@ -845,15 +1042,23 @@ impl RdmApp {
 
     /// Copies a connection, with its saved password, and selects the copy.
     fn duplicate(&mut self, connection_id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(copy) = self.library.duplicate(connection_id) else { return };
+        let Some(copy) = self.library.duplicate(connection_id) else {
+            return;
+        };
         match secrets::password(connection_id) {
             Ok(Some(password)) => {
                 if let Err(error) = secrets::set_password(&copy.id, &password) {
-                    self.notice = Some(format!("The copy was made, but its password could not be saved: {error:#}"));
+                    self.notice = Some(format!(
+                        "The copy was made, but its password could not be saved: {error:#}"
+                    ));
                 }
             }
             Ok(None) => {}
-            Err(error) => self.notice = Some(format!("The copy was made, but the saved password could not be read: {error:#}")),
+            Err(error) => {
+                self.notice = Some(format!(
+                    "The copy was made, but the saved password could not be read: {error:#}"
+                ))
+            }
         }
         self.save();
         self.selected = Some(copy.id);
@@ -878,11 +1083,18 @@ impl RdmApp {
         if let Some(connection) = self.library.remove(connection_id) {
             // Another connection may point at the same computer; keep its trust then.
             let endpoint = connection.endpoint();
-            if !self.library.connections.iter().any(|c| c.endpoint() == endpoint) {
+            if !self
+                .library
+                .connections
+                .iter()
+                .any(|c| c.endpoint() == endpoint)
+            {
                 self.library.trusted_certificates.remove(&endpoint);
             }
             if let Err(error) = secrets::delete_password(connection_id) {
-                self.notice = Some(format!("The saved password could not be removed: {error:#}"));
+                self.notice = Some(format!(
+                    "The saved password could not be removed: {error:#}"
+                ));
             }
         }
         self.save();
@@ -916,19 +1128,35 @@ impl RdmApp {
             let item = |label: &'static str, handler: Handler| {
                 let (app, id) = (app.clone(), id.clone());
                 PopupMenuItem::new(label).on_click(move |_, window, cx| {
-                    app.update(cx, |this, cx| handler(this, &id, window, cx)).ok();
+                    app.update(cx, |this, cx| handler(this, &id, window, cx))
+                        .ok();
                 })
             };
             let menu = if open {
-                menu.item(item("Switch to session", |this, id, window, cx| this.open(id, window, cx)))
-                    .item(item("Disconnect", |this, id, window, cx| this.disconnect(id, window, cx)))
+                menu.item(item("Switch to session", |this, id, window, cx| {
+                    this.open(id, window, cx)
+                }))
+                .item(item("Disconnect", |this, id, window, cx| {
+                    this.disconnect(id, window, cx)
+                }))
             } else {
-                menu.item(item("Connect", |this, id, window, cx| this.open(id, window, cx)))
+                menu.item(item("Connect", |this, id, window, cx| {
+                    this.open(id, window, cx)
+                }))
             };
             menu.separator()
-                .item(item("Edit", |this, id, window, cx| this.edit(Some(id), window, cx)))
-                .item(item("Duplicate", |this, id, window, cx| this.duplicate(id, window, cx)))
-                .item(item("Delete", |this, id, window, cx| this.ask_delete(id, window, cx)).danger())
+                .item(item("Edit", |this, id, window, cx| {
+                    this.edit(Some(id), window, cx)
+                }))
+                .item(item("Duplicate", |this, id, window, cx| {
+                    this.duplicate(id, window, cx)
+                }))
+                .item(
+                    item("Delete", |this, id, window, cx| {
+                        this.ask_delete(id, window, cx)
+                    })
+                    .danger(),
+                )
         }
     }
 
@@ -936,7 +1164,8 @@ impl RdmApp {
         let c = theme::colors(cx);
         let current = self.library.theme;
         // Keeps a press on a control from starting a window drag.
-        let no_drag = |_: &MouseDownEvent, window: &mut Window, _: &mut App| window.prevent_default();
+        let no_drag =
+            |_: &MouseDownEvent, window: &mut Window, _: &mut App| window.prevent_default();
         let mut themes = div()
             .flex()
             .flex_none()
@@ -960,11 +1189,19 @@ impl RdmApp {
                     .px(px(10.))
                     .text_size(px(12.))
                     .cursor_pointer()
-                    .when(selected, |el| el.bg(c.sel).text_color(c.strong).font_weight(FontWeight::MEDIUM))
-                    .when(!selected, |el| el.text_color(c.mute).hover(|style| style.bg(c.sel2)))
+                    .when(selected, |el| {
+                        el.bg(c.sel)
+                            .text_color(c.strong)
+                            .font_weight(FontWeight::MEDIUM)
+                    })
+                    .when(!selected, |el| {
+                        el.text_color(c.mute).hover(|style| style.bg(c.sel2))
+                    })
                     .child(label)
                     .on_mouse_down(MouseButton::Left, no_drag)
-                    .on_click(cx.listener(move |this, _, window, cx| this.set_theme(value, window, cx))),
+                    .on_click(
+                        cx.listener(move |this, _, window, cx| this.set_theme(value, window, cx)),
+                    ),
             );
         }
         let search = div()
@@ -988,9 +1225,15 @@ impl RdmApp {
             .child(
                 // The Mac symbol is too small in the monospace face.
                 div()
-                    .when(cfg!(not(target_os = "macos")), |el| el.font_family(MONO).text_size(px(11.)))
+                    .when(cfg!(not(target_os = "macos")), |el| {
+                        el.font_family(MONO).text_size(px(11.))
+                    })
                     .font_weight(FontWeight::MEDIUM)
-                    .child(if cfg!(target_os = "macos") { "⌘K" } else { "Ctrl K" }),
+                    .child(if cfg!(target_os = "macos") {
+                        "⌘K"
+                    } else {
+                        "Ctrl K"
+                    }),
             )
             .on_mouse_down(MouseButton::Left, no_drag)
             .on_click(cx.listener(|this, _, window, cx| this.open_palette(window, cx)));
@@ -1000,32 +1243,65 @@ impl RdmApp {
             .flex_row_reverse()
             .on_mouse_down(MouseButton::Left, no_drag)
             .on_click(cx.listener(|this, _, window, cx| this.edit(None, window, cx)));
-        TitleBar::new().h(px(HEADER_HEIGHT)).bg(c.panel).border_color(c.line).child(
-            div()
-                .flex()
-                .flex_1()
-                .items_center()
-                .gap_3()
-                .pr_3()
-                .child(div().flex_1().truncate().font_weight(FontWeight::SEMIBOLD).child("Remote Desktop Manager"))
-                .child(search)
-                .child(div().flex_1().flex().justify_end().gap_2().child(themes).child(new_connection)),
-        )
+        TitleBar::new()
+            .h(px(HEADER_HEIGHT))
+            .bg(c.panel)
+            .border_color(c.line)
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .items_center()
+                    .gap_3()
+                    .pr_3()
+                    .child(
+                        div()
+                            .flex_1()
+                            .truncate()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("Remote Desktop Manager"),
+                    )
+                    .child(search)
+                    .child(
+                        div()
+                            .flex_1()
+                            .flex()
+                            .justify_end()
+                            .gap_2()
+                            .child(themes)
+                            .child(new_connection),
+                    ),
+            )
     }
 
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let c = theme::colors(cx);
         let filter = self.filter_text(cx);
         let groups = group_views(&self.library, &filter);
-        let mut list = div().id("connections").flex_1().min_h_0().overflow_y_scroll().px(px(6.)).pb_2().flex().flex_col().gap(px(1.));
+        let mut list = div()
+            .id("connections")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .px(px(6.))
+            .pb_2()
+            .flex()
+            .flex_col()
+            .gap(px(1.));
         if groups.is_empty() {
-            list = list.child(div().px(px(8.)).py_2().text_color(c.mute).line_height(px(19.)).child(
-                if self.library.connections.is_empty() {
-                    "No connections yet. Choose New connection to add your first computer.".to_owned()
-                } else {
-                    format!("No connection matches \"{}\".", filter.trim())
-                },
-            ));
+            list = list.child(
+                div()
+                    .px(px(8.))
+                    .py_2()
+                    .text_color(c.mute)
+                    .line_height(px(19.))
+                    .child(if self.library.connections.is_empty() {
+                        "No connections yet. Choose New connection to add your first computer."
+                            .to_owned()
+                    } else {
+                        format!("No connection matches \"{}\".", filter.trim())
+                    }),
+            );
         }
         for (index, group) in groups.into_iter().enumerate() {
             let key = group.key.clone();
@@ -1045,9 +1321,22 @@ impl RdmApp {
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(c.mute)
                     .hover(|style| style.bg(c.sel2))
-                    .child(icon(if group.expanded { IconName::ChevronDown } else { IconName::ChevronRight }, c.mute))
+                    .child(icon(
+                        if group.expanded {
+                            IconName::ChevronDown
+                        } else {
+                            IconName::ChevronRight
+                        },
+                        c.mute,
+                    ))
                     .child(div().flex_1().truncate().child(group.title.clone()))
-                    .when(!group.expanded, |el| el.child(div().text_size(px(11.)).child(group.connections.len().to_string())))
+                    .when(!group.expanded, |el| {
+                        el.child(
+                            div()
+                                .text_size(px(11.))
+                                .child(group.connections.len().to_string()),
+                        )
+                    })
                     .on_click(cx.listener(move |this, _, _, cx| this.toggle_group(&key, cx))),
             );
             if !group.expanded {
@@ -1077,7 +1366,13 @@ impl RdmApp {
                         .when(!selected, |el| el.hover(|style| style.bg(c.sel2)))
                         .child(dot(status))
                         .child(div().flex_1().truncate().child(connection.name.clone()))
-                        .child(div().font_family(MONO).text_size(px(10.)).text_color(c.faint).child("RDP"))
+                        .child(
+                            div()
+                                .font_family(MONO)
+                                .text_size(px(10.))
+                                .text_color(c.faint)
+                                .child("RDP"),
+                        )
                         .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                             if event.click_count() >= 2 {
                                 this.open(&id, window, cx);
@@ -1089,7 +1384,14 @@ impl RdmApp {
                 );
             }
         }
-        let legend = |color: Hsla, label: &'static str| div().flex().items_center().gap(px(6.)).child(dot(color)).child(label);
+        let legend = |color: Hsla, label: &'static str| {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .child(dot(color))
+                .child(label)
+        };
         div()
             .w(px(SIDEBAR_WIDTH))
             .flex_none()
@@ -1098,7 +1400,13 @@ impl RdmApp {
             .border_r_1()
             .border_color(c.line)
             .bg(c.panel)
-            .child(div().p(px(10.)).child(Input::new(&self.filter).cleanable(true).prefix(icon(IconName::Search, c.faint))))
+            .child(
+                div().p(px(10.)).child(
+                    Input::new(&self.filter)
+                        .cleanable(true)
+                        .prefix(icon(IconName::Search, c.faint)),
+                ),
+            )
             .child(list)
             .child(
                 div()
@@ -1134,9 +1442,18 @@ impl RdmApp {
                 .cursor_pointer()
                 .map(|el| {
                     if active {
-                        el.bg(c.bg).text_color(c.strong).child(div().absolute().top_0().left_0().right_0().h(px(2.)).bg(c.accent))
+                        el.bg(c.bg).text_color(c.strong).child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .left_0()
+                                .right_0()
+                                .h(px(2.))
+                                .bg(c.accent),
+                        )
                     } else {
-                        el.text_color(c.mute).hover(|style| style.text_color(c.text))
+                        el.text_color(c.mute)
+                            .hover(|style| style.text_color(c.text))
                     }
                 })
         };
@@ -1161,28 +1478,33 @@ impl RdmApp {
                 Status::Reconnecting { .. } => (c.warndot, Some(("reconnecting", c.warn))),
                 Status::Ended(_) => (c.idle, Some(("ended", c.mute))),
             };
-            bar = bar.child(
-                tab(("tab", index).into(), self.active_tab == Some(index))
-                    .child(dot(status))
-                    .child(view.title.clone())
-                    .when_some(note, |el, (text, color)| el.child(div().text_size(px(11.)).text_color(color).child(text)))
-                    .child(
-                        div()
-                            .id(("close-tab", index))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .size(px(18.))
-                            .rounded(px(4.))
-                            .hover(|style| style.bg(c.sel))
-                            .child(icon(IconName::Close, c.faint).size(px(12.)))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                cx.stop_propagation();
-                                this.close_tab(index, window, cx);
-                            })),
-                    )
-                    .on_click(cx.listener(move |this, _, window, cx| this.activate_tab(index, window, cx))),
-            );
+            bar =
+                bar.child(
+                    tab(("tab", index).into(), self.active_tab == Some(index))
+                        .child(dot(status))
+                        .child(view.title.clone())
+                        .when_some(note, |el, (text, color)| {
+                            el.child(div().text_size(px(11.)).text_color(color).child(text))
+                        })
+                        .child(
+                            div()
+                                .id(("close-tab", index))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .size(px(18.))
+                                .rounded(px(4.))
+                                .hover(|style| style.bg(c.sel))
+                                .child(icon(IconName::Close, c.faint).size(px(12.)))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.close_tab(index, window, cx);
+                                })),
+                        )
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.activate_tab(index, window, cx)
+                        })),
+                );
         }
         bar
     }
@@ -1193,10 +1515,21 @@ impl RdmApp {
         let tab = &self.tabs[index];
         let view = tab.view.read(cx);
         let id = tab.connection_id.clone();
-        let endpoint = self.connection(&id).map(|connection| connection.endpoint()).unwrap_or_default();
+        let endpoint = self
+            .connection(&id)
+            .map(|connection| connection.endpoint())
+            .unwrap_or_default();
         let size = view.remote_size();
         let chip = |text: String| {
-            div().px(px(7.)).py(px(2.)).rounded(px(4.)).border_1().border_color(c.line2).text_size(px(11.)).text_color(c.text2).child(text)
+            div()
+                .px(px(7.))
+                .py(px(2.))
+                .rounded(px(4.))
+                .border_1()
+                .border_color(c.line2)
+                .text_size(px(11.))
+                .text_color(c.text2)
+                .child(text)
         };
         let bar = div()
             .flex()
@@ -1208,7 +1541,14 @@ impl RdmApp {
             .border_b_1()
             .border_color(c.line)
             .bg(c.panel2)
-            .child(div().flex_none().font_family(MONO).text_size(px(12.)).font_weight(FontWeight::MEDIUM).child(endpoint));
+            .child(
+                div()
+                    .flex_none()
+                    .font_family(MONO)
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(endpoint),
+            );
         match &view.status {
             Status::Connected => bar
                 .child(chip(format!("{} × {}", size.width, size.height)))
@@ -1269,8 +1609,20 @@ impl RdmApp {
         let c = theme::colors(cx);
         let filter = self.filter_text(cx);
         let needle = filter.trim().to_lowercase();
-        let mut rows: Vec<Connection> = self.library.connections.iter().filter(|x| matches_filter(x, &needle)).cloned().collect();
-        rows.sort_by_key(|x| (x.group.is_empty(), x.group.to_lowercase(), x.name.to_lowercase()));
+        let mut rows: Vec<Connection> = self
+            .library
+            .connections
+            .iter()
+            .filter(|x| matches_filter(x, &needle))
+            .cloned()
+            .collect();
+        rows.sort_by_key(|x| {
+            (
+                x.group.is_empty(),
+                x.group.to_lowercase(),
+                x.name.to_lowercase(),
+            )
+        });
         let total = self.library.connections.len();
         let summary = match (total, needle.is_empty()) {
             (0, _) => "Nothing saved yet".to_owned(),
@@ -1278,9 +1630,21 @@ impl RdmApp {
             (_, true) => format!("{total} connections"),
             (_, false) => format!("{} of {total} match \"{}\"", rows.len(), filter.trim()),
         };
-        const COLUMNS: [(&str, f32); 6] =
-            [("NAME", 0.19), ("ADDRESS", 0.25), ("USER", 0.15), ("GROUP", 0.13), ("LAST CONNECTED", 0.16), ("STATUS", 0.12)];
-        let cell = |column: usize| div().w(relative(COLUMNS[column].1)).flex_none().px(px(12.)).truncate();
+        const COLUMNS: [(&str, f32); 6] = [
+            ("NAME", 0.19),
+            ("ADDRESS", 0.25),
+            ("USER", 0.15),
+            ("GROUP", 0.13),
+            ("LAST CONNECTED", 0.16),
+            ("STATUS", 0.12),
+        ];
+        let cell = |column: usize| {
+            div()
+                .w(relative(COLUMNS[column].1))
+                .flex_none()
+                .px(px(12.))
+                .truncate()
+        };
         let mut header = div()
             .flex()
             .flex_none()
@@ -1293,7 +1657,13 @@ impl RdmApp {
         for (column, (title, _)) in COLUMNS.iter().enumerate() {
             header = header.child(cell(column).child(*title));
         }
-        let mut table = div().id("library-rows").flex_1().min_h_0().overflow_y_scroll().flex().flex_col();
+        let mut table = div()
+            .id("library-rows")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .flex()
+            .flex_col();
         for connection in &rows {
             let id = connection.id.clone();
             let selected = self.selected.as_deref() == Some(connection.id.as_str());
@@ -1303,7 +1673,11 @@ impl RdmApp {
                 Live::Connecting => (c.warndot, c.warn, "Connecting"),
                 Live::Idle => (c.idle, c.mute, "Idle"),
             };
-            let last = if live == Live::Idle { rdm_core::last_connected_label(connection.last_connected) } else { "Now".to_owned() };
+            let last = if live == Live::Idle {
+                rdm_core::last_connected_label(connection.last_connected)
+            } else {
+                "Now".to_owned()
+            };
             table = table.child(
                 div()
                     .id(SharedString::from(format!("row-{id}")))
@@ -1316,12 +1690,42 @@ impl RdmApp {
                     .cursor_pointer()
                     .when(selected, |el| el.bg(c.sel2))
                     .when(!selected, |el| el.hover(|style| style.bg(c.panel2)))
-                    .child(cell(0).font_weight(FontWeight::MEDIUM).text_color(c.strong).child(connection.name.clone()))
-                    .child(cell(1).font_family(MONO).text_size(px(12.)).child(connection.endpoint()))
-                    .child(cell(2).child(if connection.username.is_empty() { "—".to_owned() } else { connection.account() }))
-                    .child(cell(3).text_color(c.text2).child(if connection.group.is_empty() { "—".to_owned() } else { connection.group.clone() }))
+                    .child(
+                        cell(0)
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(c.strong)
+                            .child(connection.name.clone()),
+                    )
+                    .child(
+                        cell(1)
+                            .font_family(MONO)
+                            .text_size(px(12.))
+                            .child(connection.endpoint()),
+                    )
+                    .child(cell(2).child(if connection.username.is_empty() {
+                        "—".to_owned()
+                    } else {
+                        connection.account()
+                    }))
+                    .child(
+                        cell(3)
+                            .text_color(c.text2)
+                            .child(if connection.group.is_empty() {
+                                "—".to_owned()
+                            } else {
+                                connection.group.clone()
+                            }),
+                    )
                     .child(cell(4).text_color(c.mute).child(last))
-                    .child(cell(5).flex().items_center().gap(px(6.)).text_color(status_text).child(dot(status_dot)).child(status_label))
+                    .child(
+                        cell(5)
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .text_color(status_text)
+                            .child(dot(status_dot))
+                            .child(status_label),
+                    )
                     .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                         if event.click_count() >= 2 {
                             this.open(&id, window, cx);
@@ -1334,11 +1738,18 @@ impl RdmApp {
             );
         }
         if rows.is_empty() {
-            table = table.child(div().p(px(20.)).border_t_1().border_color(c.line).text_color(c.mute).child(if total == 0 {
-                "Choose New connection to add your first computer."
-            } else {
-                "No connection matches the filter."
-            }));
+            table = table.child(
+                div()
+                    .p(px(20.))
+                    .border_t_1()
+                    .border_color(c.line)
+                    .text_color(c.mute)
+                    .child(if total == 0 {
+                        "Choose New connection to add your first computer."
+                    } else {
+                        "No connection matches the filter."
+                    }),
+            );
         }
         let selected = self.selected.as_deref().and_then(|id| self.library.get(id));
         div()
@@ -1356,7 +1767,13 @@ impl RdmApp {
                             .px(px(20.))
                             .pt(px(16.))
                             .pb(px(12.))
-                            .child(div().text_size(px(20.)).font_weight(FontWeight::SEMIBOLD).text_color(c.strong).child("All connections"))
+                            .child(
+                                div()
+                                    .text_size(px(20.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(c.strong)
+                                    .child("All connections"),
+                            )
                             .child(div().mt(px(4.)).text_color(c.mute).child(summary)),
                     )
                     .child(
@@ -1378,7 +1795,11 @@ impl RdmApp {
             .child(self.render_details(selected, cx))
     }
 
-    fn render_details(&self, connection: Option<&Connection>, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_details(
+        &self,
+        connection: Option<&Connection>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let c = theme::colors(cx);
         let aside = div()
             .w(px(DETAILS_WIDTH))
@@ -1398,7 +1819,11 @@ impl RdmApp {
         let id = connection.id.clone();
         let edit_id = connection.id.clone();
         let open = self.tab_for(&connection.id).is_some();
-        let trusted = self.library.trusted_certificates.get(&connection.endpoint()).cloned();
+        let trusted = self
+            .library
+            .trusted_certificates
+            .get(&connection.endpoint())
+            .cloned();
         let pair = |label: &'static str, value: String| {
             div()
                 .w(relative(0.5))
@@ -1411,21 +1836,43 @@ impl RdmApp {
         aside
             .child(
                 div()
-                    .child(div().text_size(px(16.)).font_weight(FontWeight::SEMIBOLD).text_color(c.strong).truncate().child(connection.name.clone()))
-                    .child(div().mt(px(4.)).font_family(MONO).text_size(px(12.)).truncate().child(connection.endpoint())),
+                    .child(
+                        div()
+                            .text_size(px(16.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(c.strong)
+                            .truncate()
+                            .child(connection.name.clone()),
+                    )
+                    .child(
+                        div()
+                            .mt(px(4.))
+                            .font_family(MONO)
+                            .text_size(px(12.))
+                            .truncate()
+                            .child(connection.endpoint()),
+                    ),
             )
             .child(
                 div()
                     .flex()
                     .gap(px(8.))
                     .child(
-                        button("details-connect", if open { "Switch to session" } else { "Connect" }, Kind::Primary, &c)
-                            .flex_1()
-                            .on_click(cx.listener(move |this, _, window, cx| this.open(&id, window, cx))),
+                        button(
+                            "details-connect",
+                            if open { "Switch to session" } else { "Connect" },
+                            Kind::Primary,
+                            &c,
+                        )
+                        .flex_1()
+                        .on_click(
+                            cx.listener(move |this, _, window, cx| this.open(&id, window, cx)),
+                        ),
                     )
                     .child(
-                        button("details-edit", "Edit", Kind::Plain, &c)
-                            .on_click(cx.listener(move |this, _, window, cx| this.edit(Some(&edit_id), window, cx))),
+                        button("details-edit", "Edit", Kind::Plain, &c).on_click(cx.listener(
+                            move |this, _, window, cx| this.edit(Some(&edit_id), window, cx),
+                        )),
                     ),
             )
             .child(
@@ -1436,24 +1883,70 @@ impl RdmApp {
                     .pt(px(14.))
                     .border_t_1()
                     .border_color(c.line)
-                    .child(grid(pair("Protocol", "RDP".into()), pair("Security", "NLA (CredSSP)".into())))
                     .child(grid(
-                        pair("User", if connection.username.is_empty() { "Asked on connect".into() } else { connection.account() }),
-                        pair("Group", if connection.group.is_empty() { "None".into() } else { connection.group.clone() }),
+                        pair("Protocol", "RDP".into()),
+                        pair("Security", "NLA (CredSSP)".into()),
                     ))
                     .child(grid(
-                        pair("Display", if connection.resize_with_window { "Match window".into() } else { "Fixed size".into() }),
-                        pair("Last connected", rdm_core::last_connected_label(connection.last_connected)),
+                        pair(
+                            "User",
+                            if connection.username.is_empty() {
+                                "Asked on connect".into()
+                            } else {
+                                connection.account()
+                            },
+                        ),
+                        pair(
+                            "Group",
+                            if connection.group.is_empty() {
+                                "None".into()
+                            } else {
+                                connection.group.clone()
+                            },
+                        ),
                     ))
-                    .child(grid(pair("Clipboard", if connection.share_clipboard { "Text".into() } else { "Not shared".into() }), div())),
+                    .child(grid(
+                        pair(
+                            "Display",
+                            if connection.resize_with_window {
+                                "Match window".into()
+                            } else {
+                                "Fixed size".into()
+                            },
+                        ),
+                        pair(
+                            "Last connected",
+                            rdm_core::last_connected_label(connection.last_connected),
+                        ),
+                    ))
+                    .child(grid(
+                        pair(
+                            "Clipboard",
+                            if connection.share_clipboard {
+                                "Text".into()
+                            } else {
+                                "Not shared".into()
+                            },
+                        ),
+                        div(),
+                    )),
             )
             .child(
                 div()
                     .pt(px(14.))
                     .border_t_1()
                     .border_color(c.line)
-                    .child(div().text_size(px(11.)).text_color(c.mute).child("Certificate"))
-                    .child(div().mt(px(2.)).child(if trusted.is_some() { "Trusted" } else { "Not trusted yet" }))
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(c.mute)
+                            .child("Certificate"),
+                    )
+                    .child(div().mt(px(2.)).child(if trusted.is_some() {
+                        "Trusted"
+                    } else {
+                        "Not trusted yet"
+                    }))
                     .when_some(trusted, |el, fingerprint| {
                         el.child(
                             div()
@@ -1473,7 +1966,12 @@ impl RdmApp {
         let items = self.current_palette_items(cx);
         let mut list = div().flex().flex_col().p(px(6.)).gap(px(1.));
         if items.is_empty() {
-            list = list.child(div().p_3().text_color(c.mute).child("Type a name, or a host to connect to."));
+            list = list.child(
+                div()
+                    .p_3()
+                    .text_color(c.mute)
+                    .child("Type a name, or a host to connect to."),
+            );
         }
         for (index, item) in items.into_iter().enumerate() {
             let highlighted = index == palette.highlighted;
@@ -1491,15 +1989,31 @@ impl RdmApp {
                     .when(highlighted, |el| el.bg(c.sel).text_color(c.strong))
                     .when(!highlighted, |el| el.hover(|style| style.bg(c.sel2)))
                     .child(div().flex_none().child(item.label))
-                    .child(div().flex_1().truncate().font_family(MONO).text_size(px(11.)).text_color(c.mute).child(item.detail))
-                    .on_click(cx.listener(move |this, _, window, cx| this.run_palette_action(action.clone(), window, cx))),
+                    .child(
+                        div()
+                            .flex_1()
+                            .truncate()
+                            .font_family(MONO)
+                            .text_size(px(11.))
+                            .text_color(c.mute)
+                            .child(item.detail),
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.run_palette_action(action.clone(), window, cx)
+                    })),
             );
         }
         modal(
             &c,
             Some(96.),
             card("palette", 620., &c)
-                .child(div().p(px(10.)).border_b_1().border_color(c.line).child(Input::new(&palette.query).prefix(icon(IconName::Search, c.faint))))
+                .child(
+                    div()
+                        .p(px(10.))
+                        .border_b_1()
+                        .border_color(c.line)
+                        .child(Input::new(&palette.query).prefix(icon(IconName::Search, c.faint))),
+                )
                 .child(list)
                 .child(
                     div()
@@ -1517,7 +2031,15 @@ impl RdmApp {
     fn render_editor(&self, editor: &Editor, cx: &mut Context<Self>) -> impl IntoElement {
         let c = theme::colors(cx);
         let existing = editor.id.clone();
-        let mut nav = div().w(px(170.)).flex_none().flex().flex_col().gap(px(2.)).p(px(8.)).border_r_1().border_color(c.line);
+        let mut nav = div()
+            .w(px(170.))
+            .flex_none()
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .p(px(8.))
+            .border_r_1()
+            .border_color(c.line);
         for (id, label, section) in [
             ("section-general", "General", Section::General),
             ("section-display", "Display", Section::Display),
@@ -1534,8 +2056,14 @@ impl RdmApp {
                     .px(px(10.))
                     .rounded(px(5.))
                     .cursor_pointer()
-                    .when(selected, |el| el.bg(c.sel).text_color(c.strong).font_weight(FontWeight::MEDIUM))
-                    .when(!selected, |el| el.text_color(c.text2).hover(|style| style.bg(c.sel2)))
+                    .when(selected, |el| {
+                        el.bg(c.sel)
+                            .text_color(c.strong)
+                            .font_weight(FontWeight::MEDIUM)
+                    })
+                    .when(!selected, |el| {
+                        el.text_color(c.text2).hover(|style| style.bg(c.sel2))
+                    })
                     .child(label)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if let Some(editor) = this.editor.as_mut() {
@@ -1545,7 +2073,14 @@ impl RdmApp {
                     })),
             );
         }
-        let body = div().flex_1().min_w_0().flex().flex_col().gap(px(14.)).px(px(22.)).py(px(18.));
+        let body = div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap(px(14.))
+            .px(px(22.))
+            .py(px(18.));
         let body = match editor.section {
             Section::General => body
                 .child(field("Name", &editor.name, &c))
@@ -1633,7 +2168,11 @@ impl RdmApp {
                         .text_size(px(15.))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(c.strong)
-                        .child(if existing.is_some() { "Edit connection" } else { "New connection" }),
+                        .child(if existing.is_some() {
+                            "Edit connection"
+                        } else {
+                            "New connection"
+                        }),
                 )
                 .child(div().flex_1().min_h_0().flex().child(nav).child(body))
                 .child(
@@ -1648,22 +2187,33 @@ impl RdmApp {
                         .border_color(c.line)
                         .when_some(existing, |el, id| {
                             el.child(
-                                button("editor-delete", "Delete", Kind::Danger, &c)
-                                    .on_click(cx.listener(move |this, _, window, cx| this.ask_delete(&id, window, cx))),
+                                button("editor-delete", "Delete", Kind::Danger, &c).on_click(
+                                    cx.listener(move |this, _, window, cx| {
+                                        this.ask_delete(&id, window, cx)
+                                    }),
+                                ),
                             )
                         })
-                        .child(div().flex_1().min_w_0().truncate().text_size(px(12.)).text_color(c.danger).children(editor.error.clone()))
                         .child(
-                            button("editor-cancel", "Cancel", Kind::Plain, &c)
-                                .on_click(cx.listener(|this, _, window, cx| this.close_dialogs(window, cx))),
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(12.))
+                                .text_color(c.danger)
+                                .children(editor.error.clone()),
                         )
-                        .child(
-                            button("editor-save", "Save", Kind::Plain, &c)
-                                .on_click(cx.listener(|this, _, window, cx| this.save_editor(false, window, cx))),
-                        )
+                        .child(button("editor-cancel", "Cancel", Kind::Plain, &c).on_click(
+                            cx.listener(|this, _, window, cx| this.close_dialogs(window, cx)),
+                        ))
+                        .child(button("editor-save", "Save", Kind::Plain, &c).on_click(
+                            cx.listener(|this, _, window, cx| this.save_editor(false, window, cx)),
+                        ))
                         .child(
                             button("editor-save-connect", "Save and connect", Kind::Primary, &c)
-                                .on_click(cx.listener(|this, _, window, cx| this.save_editor(true, window, cx))),
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.save_editor(true, window, cx)
+                                })),
                         ),
                 ),
         )
@@ -1684,8 +2234,21 @@ impl RdmApp {
                         .py(px(14.))
                         .border_b_1()
                         .border_color(c.line)
-                        .child(div().text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).text_color(c.strong).child(format!("Sign in to {name}")))
-                        .child(div().mt(px(4.)).font_family(MONO).text_size(px(12.)).text_color(c.mute).child(endpoint)),
+                        .child(
+                            div()
+                                .text_size(px(15.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(c.strong)
+                                .child(format!("Sign in to {name}")),
+                        )
+                        .child(
+                            div()
+                                .mt(px(4.))
+                                .font_family(MONO)
+                                .text_size(px(12.))
+                                .text_color(c.mute)
+                                .child(endpoint),
+                        ),
                 )
                 .child(
                     div()
@@ -1718,20 +2281,30 @@ impl RdmApp {
                         .border_t_1()
                         .border_color(c.line)
                         .child(
-                            button("sign-in-cancel", "Cancel", Kind::Plain, &c)
-                                .on_click(cx.listener(|this, _, window, cx| this.close_dialogs(window, cx))),
+                            button("sign-in-cancel", "Cancel", Kind::Plain, &c).on_click(
+                                cx.listener(|this, _, window, cx| this.close_dialogs(window, cx)),
+                            ),
                         )
                         .child(
-                            button("sign-in-connect", "Connect", Kind::Primary, &c)
-                                .on_click(cx.listener(|this, _, window, cx| this.submit_sign_in(window, cx))),
+                            button("sign-in-connect", "Connect", Kind::Primary, &c).on_click(
+                                cx.listener(|this, _, window, cx| this.submit_sign_in(window, cx)),
+                            ),
                         ),
                 ),
         )
     }
 
-    fn render_confirm_delete(&self, connection_id: &str, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_confirm_delete(
+        &self,
+        connection_id: &str,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let c = theme::colors(cx);
-        let name = self.library.get(connection_id).map(|x| x.name.clone()).unwrap_or_default();
+        let name = self
+            .library
+            .get(connection_id)
+            .map(|x| x.name.clone())
+            .unwrap_or_default();
         let open = self.tab_for(connection_id).is_some();
         let id = connection_id.to_owned();
         modal(
@@ -1780,7 +2353,11 @@ impl RdmApp {
         let view = self.tabs[index].view.read(cx);
         let connected = matches!(view.status, Status::Connected);
         let title = view.title.clone();
-        let hint = if cfg!(target_os = "macos") { "⌃⌘F" } else { "Ctrl+Alt+Enter" };
+        let hint = if cfg!(target_os = "macos") {
+            "⌃⌘F"
+        } else {
+            "Ctrl+Alt+Enter"
+        };
         div()
             .relative()
             .size_full()
@@ -1803,53 +2380,73 @@ impl RdmApp {
             )
             .when(self.show_bar || !connected, |el| {
                 el.child(
-                    div().absolute().top_0().left_0().right_0().flex().justify_center().child(
-                        div()
-                            .id("full-screen-bar")
-                            .occlude()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.))
-                            .h(px(TOOLBAR_HEIGHT))
-                            .pl(px(12.))
-                            .pr(px(6.))
-                            .bg(c.panel)
-                            .text_color(c.text)
-                            .border_1()
-                            .border_t_0()
-                            .border_color(c.line2)
-                            .rounded_b(px(8.))
-                            .shadow_lg()
-                            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                                if !*hovered {
-                                    this.show_bar = false;
-                                    cx.notify();
-                                }
-                            }))
-                            .child(dot(if connected { c.okdot } else { c.idle }))
-                            .child(div().font_weight(FontWeight::MEDIUM).child(title))
-                            .child(div().text_size(px(11.)).text_color(c.faint).child(hint))
-                            .when(connected, |el| {
-                                el.child(button("bar-ctrl-alt-del", "Ctrl+Alt+Del", Kind::Plain, &c).h(px(26.)).on_click(
-                                    cx.listener(move |this, _, window, cx| {
-                                        if let Some(tab) = this.tabs.get(index) {
-                                            tab.view.read(cx).send_ctrl_alt_del();
-                                        }
-                                        this.restore_focus(window, cx);
-                                    }),
-                                ))
-                            })
-                            .child(
-                                button("bar-exit", "Exit full screen", Kind::Plain, &c)
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .right_0()
+                        .flex()
+                        .justify_center()
+                        .child(
+                            div()
+                                .id("full-screen-bar")
+                                .occlude()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .h(px(TOOLBAR_HEIGHT))
+                                .pl(px(12.))
+                                .pr(px(6.))
+                                .bg(c.panel)
+                                .text_color(c.text)
+                                .border_1()
+                                .border_t_0()
+                                .border_color(c.line2)
+                                .rounded_b(px(8.))
+                                .shadow_lg()
+                                .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                                    if !*hovered {
+                                        this.show_bar = false;
+                                        cx.notify();
+                                    }
+                                }))
+                                .child(dot(if connected { c.okdot } else { c.idle }))
+                                .child(div().font_weight(FontWeight::MEDIUM).child(title))
+                                .child(div().text_size(px(11.)).text_color(c.faint).child(hint))
+                                .when(connected, |el| {
+                                    el.child(
+                                        button("bar-ctrl-alt-del", "Ctrl+Alt+Del", Kind::Plain, &c)
+                                            .h(px(26.))
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                if let Some(tab) = this.tabs.get(index) {
+                                                    tab.view.read(cx).send_ctrl_alt_del();
+                                                }
+                                                this.restore_focus(window, cx);
+                                            })),
+                                    )
+                                })
+                                .child(
+                                    button("bar-exit", "Exit full screen", Kind::Plain, &c)
+                                        .h(px(26.))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.toggle_full_screen(window, cx)
+                                        })),
+                                )
+                                .child(
+                                    button(
+                                        "bar-disconnect",
+                                        if connected { "Disconnect" } else { "Close" },
+                                        Kind::Danger,
+                                        &c,
+                                    )
                                     .h(px(26.))
-                                    .on_click(cx.listener(|this, _, window, cx| this.toggle_full_screen(window, cx))),
-                            )
-                            .child(
-                                button("bar-disconnect", if connected { "Disconnect" } else { "Close" }, Kind::Danger, &c)
-                                    .h(px(26.))
-                                    .on_click(cx.listener(move |this, _, window, cx| this.close_tab(index, window, cx))),
-                            ),
-                    ),
+                                    .on_click(cx.listener(
+                                        move |this, _, window, cx| {
+                                            this.close_tab(index, window, cx)
+                                        },
+                                    )),
+                                ),
+                        ),
                 )
             })
     }
@@ -1859,7 +2456,10 @@ impl RdmApp {
         let text = match self.active_tab.map(|i| &self.tabs[i]) {
             Some(tab) => {
                 let view = tab.view.read(cx);
-                let endpoint = self.connection(&tab.connection_id).map(|x| x.endpoint()).unwrap_or_default();
+                let endpoint = self
+                    .connection(&tab.connection_id)
+                    .map(|x| x.endpoint())
+                    .unwrap_or_default();
                 match &view.status {
                     Status::Connecting => format!("Connecting to {endpoint}"),
                     Status::Reconnecting { .. } => format!("Reconnecting to {endpoint}"),
@@ -1896,12 +2496,22 @@ impl Render for RdmApp {
             window.focus(&self.focus, cx);
         }
         let c = theme::colors(cx);
-        let main = div().flex_1().min_h_0().min_w_0().flex().flex_col().child(self.render_tabs(cx)).map(|el| match self.active_tab {
-            Some(index) => el
-                .child(self.render_session_toolbar(index, cx))
-                .child(div().flex_1().min_h_0().child(self.tabs[index].view.clone())),
-            None => el.child(div().flex_1().min_h_0().child(self.render_library(cx))),
-        });
+        let main = div()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .child(self.render_tabs(cx))
+            .map(|el| match self.active_tab {
+                Some(index) => el.child(self.render_session_toolbar(index, cx)).child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .child(self.tabs[index].view.clone()),
+                ),
+                None => el.child(div().flex_1().min_h_0().child(self.render_library(cx))),
+            });
         div()
             .id("root")
             .track_focus(&self.focus)
@@ -1913,9 +2523,15 @@ impl Render for RdmApp {
             .text_color(c.text)
             .font_family(SANS)
             .text_size(px(13.))
-            .on_action(cx.listener(|this, _: &ToggleFullScreen, window, cx| this.toggle_full_screen(window, cx)))
+            .on_action(cx.listener(|this, _: &ToggleFullScreen, window, cx| {
+                this.toggle_full_screen(window, cx)
+            }))
             .on_action(cx.listener(|this, _: &QuickConnect, window, cx| {
-                if this.palette.is_some() { this.close_dialogs(window, cx) } else { this.open_palette(window, cx) }
+                if this.palette.is_some() {
+                    this.close_dialogs(window, cx)
+                } else {
+                    this.open_palette(window, cx)
+                }
             }))
             // Seen before the focused control gets the key, so Esc closes a dialog even
             // from inside a text field.
@@ -1934,35 +2550,47 @@ impl Render for RdmApp {
             .map(|el| match self.active_tab.filter(|_| self.full_screen) {
                 Some(index) => el.child(self.render_full_screen(index, cx)),
                 None => el
-                .child(self.render_header(cx))
-                .when_some(self.notice.clone(), |el, notice| {
-                    el.child(
+                    .child(self.render_header(cx))
+                    .when_some(self.notice.clone(), |el, notice| {
+                        el.child(
+                            div()
+                                .flex()
+                                .flex_none()
+                                .items_center()
+                                .gap_3()
+                                .px_3()
+                                .py_2()
+                                .border_b_1()
+                                .border_color(c.dangerline)
+                                .bg(c.panel2)
+                                .text_color(c.danger)
+                                .child(div().flex_1().child(notice))
+                                .child(
+                                    button("dismiss-notice", "Dismiss", Kind::Plain, &c)
+                                        .h(px(24.))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.notice = None;
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                    })
+                    .child(
                         div()
+                            .flex_1()
+                            .min_h_0()
                             .flex()
-                            .flex_none()
-                            .items_center()
-                            .gap_3()
-                            .px_3()
-                            .py_2()
-                            .border_b_1()
-                            .border_color(c.dangerline)
-                            .bg(c.panel2)
-                            .text_color(c.danger)
-                            .child(div().flex_1().child(notice))
-                            .child(button("dismiss-notice", "Dismiss", Kind::Plain, &c).h(px(24.)).on_click(cx.listener(|this, _, _, cx| {
-                                this.notice = None;
-                                cx.notify();
-                            }))),
-                    )
-                })
-                .child(
-                    div()
-                        .flex_1()
-                        .min_h_0()
-                        .flex()
-                        .child(self.render_sidebar(cx))
-                        .child(div().flex_1().min_w_0().flex().flex_col().child(main).child(self.render_status_bar(cx))),
-                ),
+                            .child(self.render_sidebar(cx))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .child(main)
+                                    .child(self.render_status_bar(cx)),
+                            ),
+                    ),
             })
             .map(|el| {
                 if let Some(palette) = &self.palette {
@@ -1988,7 +2616,11 @@ mod tests {
 
     fn library() -> Library {
         let mut library = Library::default();
-        for (name, host, group) in [("sql-primary", "sql.corp.example", "Production"), ("stg-sql", "10.1.1.5", "Staging"), ("web-01", "web.corp.example", "")] {
+        for (name, host, group) in [
+            ("sql-primary", "sql.corp.example", "Production"),
+            ("stg-sql", "10.1.1.5", "Staging"),
+            ("web-01", "web.corp.example", ""),
+        ] {
             let mut c = Connection::new(name, host);
             c.group = group.into();
             library.upsert(c);
@@ -1999,7 +2631,10 @@ mod tests {
     #[test]
     fn endpoints_parse_with_and_without_a_port() {
         assert_eq!(parse_endpoint("host"), Some(("host".into(), 3389)));
-        assert_eq!(parse_endpoint(" 10.0.0.1:3390 "), Some(("10.0.0.1".into(), 3390)));
+        assert_eq!(
+            parse_endpoint(" 10.0.0.1:3390 "),
+            Some(("10.0.0.1".into(), 3390))
+        );
         assert_eq!(parse_endpoint("host:notaport"), None);
         assert_eq!(parse_endpoint("two words"), None);
         assert_eq!(parse_endpoint(""), None);
@@ -2009,7 +2644,11 @@ mod tests {
     fn empty_query_lists_saved_connections_only() {
         let items = palette_items(&library(), "");
         assert_eq!(items.len(), 3);
-        assert!(items.iter().all(|i| matches!(i.action, PaletteAction::Open(_))));
+        assert!(
+            items
+                .iter()
+                .all(|i| matches!(i.action, PaletteAction::Open(_)))
+        );
     }
 
     #[test]
@@ -2017,7 +2656,13 @@ mod tests {
         let items = palette_items(&library(), "SQL");
         let labels: Vec<_> = items.iter().map(|i| i.label.as_str()).collect();
         assert_eq!(&labels[..2], ["sql-primary", "stg-sql"]);
-        assert_eq!(items[2].action, PaletteAction::Direct { host: "SQL".into(), port: 3389 });
+        assert_eq!(
+            items[2].action,
+            PaletteAction::Direct {
+                host: "SQL".into(),
+                port: 3389
+            }
+        );
         assert_eq!(items[3].action, PaletteAction::New("SQL".into()));
         // Matching by host, not name.
         assert_eq!(palette_items(&library(), "10.1.1")[0].label, "stg-sql");
@@ -2029,15 +2674,28 @@ mod tests {
         library.collapsed_groups.insert("Production".into());
         let all = group_views(&library, "");
         let titles: Vec<_> = all.iter().map(|g| (g.title.as_str(), g.expanded)).collect();
-        assert_eq!(titles, [("Production", false), ("Staging", true), ("Ungrouped", true)]);
+        assert_eq!(
+            titles,
+            [
+                ("Production", false),
+                ("Staging", true),
+                ("Ungrouped", true)
+            ]
+        );
 
         // "corp" is in two hosts; the collapsed group opens so its match is visible.
         let filtered = group_views(&library, " CORP ");
-        let titles: Vec<_> = filtered.iter().map(|g| (g.title.as_str(), g.expanded, g.connections.len())).collect();
+        let titles: Vec<_> = filtered
+            .iter()
+            .map(|g| (g.title.as_str(), g.expanded, g.connections.len()))
+            .collect();
         assert_eq!(titles, [("Production", true, 1), ("Ungrouped", true, 1)]);
 
         // A group name matches every connection in it.
-        assert_eq!(group_views(&library, "staging")[0].connections[0].name, "stg-sql");
+        assert_eq!(
+            group_views(&library, "staging")[0].connections[0].name,
+            "stg-sql"
+        );
         assert!(group_views(&library, "nothing-like-this").is_empty());
     }
 }

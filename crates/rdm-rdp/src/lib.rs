@@ -6,12 +6,16 @@ use std::sync::Arc;
 
 use anyhow::{Context as _, Result, bail};
 use ironrdp_connector::connection_activation::ConnectionActivationState;
-use ironrdp_connector::{ClientConnector, Config, ConnectionOutcome, Credentials, DesktopSize, ServerName};
+use ironrdp_connector::{
+    ClientConnector, Config, ConnectionOutcome, Credentials, DesktopSize, ServerName,
+};
 use ironrdp_core::WriteBuf;
 use ironrdp_displaycontrol::client::DisplayControlClient;
 use ironrdp_dvc::DrdynvcClient;
 use ironrdp_graphics::image_processing::PixelFormat;
-use ironrdp_input::{Database, MouseButton as RdpButton, MousePosition, Operation, Scancode, WheelRotations};
+use ironrdp_input::{
+    Database, MouseButton as RdpButton, MousePosition, Operation, Scancode, WheelRotations,
+};
 use ironrdp_pdu::gcc::{ConnectionType, KeyboardType};
 use ironrdp_pdu::geometry::InclusiveRectangle;
 use ironrdp_pdu::rdp::capability_sets::{MajorPlatformType, RailSupportLevel};
@@ -21,8 +25,8 @@ use ironrdp_session::{ActiveStageBuilder, ActiveStageOutput};
 use ironrdp_tokio::reqwest::ReqwestNetworkClient;
 use ironrdp_tokio::{FramedWrite as _, TokioFramed};
 use rdm_session::{
-    CertificateInfo, ConnectParams, InputEvent, MouseButton, SessionBackend, SessionCommand, SessionEvent,
-    SessionHandle, session_pair,
+    CertificateInfo, ConnectParams, InputEvent, MouseButton, SessionBackend, SessionCommand,
+    SessionEvent, SessionHandle, session_pair,
 };
 use sha2::{Digest as _, Sha256};
 use tokio::net::TcpStream;
@@ -44,7 +48,10 @@ pub fn connect(runtime: &tokio::runtime::Handle, params: ConnectParams) -> Sessi
             Err(error) => {
                 let lost = is_network_failure(&error);
                 tracing::error!(?error, lost, "RDP session failed");
-                let _ = events.send(SessionEvent::Failed { error: describe_failure(&format!("{error:#}")), lost });
+                let _ = events.send(SessionEvent::Failed {
+                    error: describe_failure(&format!("{error:#}")),
+                    lost,
+                });
             }
         }
     });
@@ -84,12 +91,27 @@ pub fn describe_failure(technical: &str) -> String {
             "The server rejected the user name or password. For a domain account, enter the user name as \
              DOMAIN\\user or user@domain. Accounts that only allow Kerberos sign-in are not supported yet.",
         ),
-        ("STATUS_ACCOUNT_LOCKED_OUT", "This account is locked out. Wait, or ask an administrator to unlock it."),
+        (
+            "STATUS_ACCOUNT_LOCKED_OUT",
+            "This account is locked out. Wait, or ask an administrator to unlock it.",
+        ),
         ("STATUS_ACCOUNT_DISABLED", "This account is disabled."),
-        ("STATUS_PASSWORD_EXPIRED", "The password for this account has expired and must be changed first."),
-        ("STATUS_PASSWORD_MUST_CHANGE", "The password for this account must be changed before signing in."),
-        ("STATUS_ACCOUNT_RESTRICTION", "The server's policy does not allow this account to sign in this way."),
-        ("STATUS_LOGON_TYPE_NOT_GRANTED", "This account is not allowed to sign in through Remote Desktop."),
+        (
+            "STATUS_PASSWORD_EXPIRED",
+            "The password for this account has expired and must be changed first.",
+        ),
+        (
+            "STATUS_PASSWORD_MUST_CHANGE",
+            "The password for this account must be changed before signing in.",
+        ),
+        (
+            "STATUS_ACCOUNT_RESTRICTION",
+            "The server's policy does not allow this account to sign in this way.",
+        ),
+        (
+            "STATUS_LOGON_TYPE_NOT_GRANTED",
+            "This account is not allowed to sign in through Remote Desktop.",
+        ),
     ];
     match known.iter().find(|(code, _)| technical.contains(code)) {
         Some((code, message)) => format!("{message} ({code})"),
@@ -99,10 +121,17 @@ pub fn describe_failure(technical: &str) -> String {
 
 fn build_config(params: &ConnectParams) -> Config {
     Config {
-        desktop_size: DesktopSize { width: params.width, height: params.height },
+        desktop_size: DesktopSize {
+            width: params.width,
+            height: params.height,
+        },
         monitor_layout: None,
         // Windows only honours a desktop scale together with a device scale of 100, 140 or 180.
-        desktop_scale_factor: if params.scale_percent > 100 { params.scale_percent.clamp(100, 500) } else { 0 },
+        desktop_scale_factor: if params.scale_percent > 100 {
+            params.scale_percent.clamp(100, 500)
+        } else {
+            0
+        },
         desktop_physical_size: None,
         desktop_orientation: None,
         device_scale_factor: match params.scale_percent {
@@ -159,7 +188,11 @@ fn build_config(params: &ConnectParams) -> Config {
 }
 
 pub fn fingerprint(der: &[u8]) -> String {
-    Sha256::digest(der).iter().map(|b| format!("{b:02X}")).collect::<Vec<_>>().join(":")
+    Sha256::digest(der)
+        .iter()
+        .map(|b| format!("{b:02X}"))
+        .collect::<Vec<_>>()
+        .join(":")
 }
 
 /// Longest wait for one step of connecting. The TLS step has none: it may be waiting for
@@ -168,22 +201,37 @@ const STEP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
 /// Runs a step, turning a server that never answers into a timed-out I/O error, which
 /// counts as a network failure.
-async fn within<T, E>(limit: std::time::Duration, step: impl std::future::Future<Output = Result<T, E>>) -> Result<T>
+async fn within<T, E>(
+    limit: std::time::Duration,
+    step: impl std::future::Future<Output = Result<T, E>>,
+) -> Result<T>
 where
     E: Into<anyhow::Error>,
 {
     match tokio::time::timeout(limit, step).await {
         Ok(result) => result.map_err(Into::into),
-        Err(_) => Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "the server did not answer in time").into()),
+        Err(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "the server did not answer in time",
+        )
+        .into()),
     }
 }
 
 async fn run(params: ConnectParams, backend: SessionBackend) -> Result<String> {
-    let SessionBackend { events, frame_dirty, frame, commands } = backend;
+    let SessionBackend {
+        events,
+        frame_dirty,
+        frame,
+        commands,
+    } = backend;
 
-    let tcp = within(STEP_TIMEOUT, TcpStream::connect((params.host.as_str(), params.port)))
-        .await
-        .with_context(|| format!("could not reach {}:{}", params.host, params.port))?;
+    let tcp = within(
+        STEP_TIMEOUT,
+        TcpStream::connect((params.host.as_str(), params.port)),
+    )
+    .await
+    .with_context(|| format!("could not reach {}:{}", params.host, params.port))?;
     tcp.set_nodelay(true)?;
     // Notice a network that disappeared silently (Wi-Fi gone, laptop asleep) within about
     // half a minute; an idle RDP session otherwise sends nothing that could fail.
@@ -191,13 +239,17 @@ async fn run(params: ConnectParams, backend: SessionBackend) -> Result<String> {
         .with_time(std::time::Duration::from_secs(10))
         .with_interval(std::time::Duration::from_secs(5))
         .with_retries(3);
-    socket2::SockRef::from(&tcp).set_tcp_keepalive(&keepalive).context("could not enable keepalive")?;
+    socket2::SockRef::from(&tcp)
+        .set_tcp_keepalive(&keepalive)
+        .context("could not enable keepalive")?;
     let client_addr = tcp.local_addr()?;
 
     let mut framed = TokioFramed::new(tcp);
     // The display control channel lets the desktop follow the window size.
-    let dynamic_channels = DrdynvcClient::new().with_dynamic_channel(DisplayControlClient::new(|_| Ok(Vec::new())));
-    let mut connector = ClientConnector::new(build_config(&params), client_addr).with_static_channel(dynamic_channels);
+    let dynamic_channels =
+        DrdynvcClient::new().with_dynamic_channel(DisplayControlClient::new(|_| Ok(Vec::new())));
+    let mut connector = ClientConnector::new(build_config(&params), client_addr)
+        .with_static_channel(dynamic_channels);
     let mut clipboard = if params.clipboard {
         let (channel, clipboard) = clipboard::channel();
         connector.attach_static_channel(channel);
@@ -205,25 +257,42 @@ async fn run(params: ConnectParams, backend: SessionBackend) -> Result<String> {
     } else {
         None
     };
-    let should_upgrade = within(STEP_TIMEOUT, ironrdp_tokio::connect_begin(&mut framed, &mut connector))
-        .await
-        .context("RDP negotiation failed")?;
+    let should_upgrade = within(
+        STEP_TIMEOUT,
+        ironrdp_tokio::connect_begin(&mut framed, &mut connector),
+    )
+    .await
+    .context("RDP negotiation failed")?;
 
     // The callback only runs when the OS trust store rejects the certificate.
     let prompt_events = events.clone();
     let prompt_host = params.host.clone();
-    let on_untrusted: ironrdp_tls::CertificateValidationCallback = Arc::new(move |der, _server_name, _endpoint| {
-        let (reply_tx, reply_rx) = flume::bounded(1);
-        let info = CertificateInfo { host: prompt_host.clone(), fingerprint: fingerprint(der), der: der.to_vec() };
-        if prompt_events.send(SessionEvent::CertificatePrompt { info, reply: reply_tx }).is_err() {
-            return false;
-        }
-        reply_rx.recv().unwrap_or(false)
-    });
-    let (tls, certificate) =
-        ironrdp_tls::upgrade_with_certificate_validation_callback(framed.into_inner_no_leftover(), &params.host, on_untrusted)
-            .await
-            .context("TLS handshake failed or the certificate was not trusted")?;
+    let on_untrusted: ironrdp_tls::CertificateValidationCallback =
+        Arc::new(move |der, _server_name, _endpoint| {
+            let (reply_tx, reply_rx) = flume::bounded(1);
+            let info = CertificateInfo {
+                host: prompt_host.clone(),
+                fingerprint: fingerprint(der),
+                der: der.to_vec(),
+            };
+            if prompt_events
+                .send(SessionEvent::CertificatePrompt {
+                    info,
+                    reply: reply_tx,
+                })
+                .is_err()
+            {
+                return false;
+            }
+            reply_rx.recv().unwrap_or(false)
+        });
+    let (tls, certificate) = ironrdp_tls::upgrade_with_certificate_validation_callback(
+        framed.into_inner_no_leftover(),
+        &params.host,
+        on_untrusted,
+    )
+    .await
+    .context("TLS handshake failed or the certificate was not trusted")?;
     let upgraded = ironrdp_tokio::mark_as_upgraded(should_upgrade, &mut connector);
     let server_public_key = ironrdp_tls::extract_tls_server_public_key(&certificate)
         .context("server certificate has no public key")?
@@ -247,7 +316,9 @@ async fn run(params: ConnectParams, backend: SessionBackend) -> Result<String> {
     .context("sign-in failed")?;
     let result = match outcome {
         ConnectionOutcome::Connected(result) => result,
-        ConnectionOutcome::Redirected(_) => bail!("the server redirected the connection, which is not supported yet"),
+        ConnectionOutcome::Redirected(_) => {
+            bail!("the server redirected the connection, which is not supported yet")
+        }
     };
 
     let mut width = result.desktop_size.width;
@@ -258,7 +329,10 @@ async fn run(params: ConnectParams, backend: SessionBackend) -> Result<String> {
         let mut shared = frame.lock().unwrap();
         *shared = rdm_session::FrameBuffer::new(u32::from(width), u32::from(height));
     }
-    let _ = events.send(SessionEvent::Connected { width: u32::from(width), height: u32::from(height) });
+    let _ = events.send(SessionEvent::Connected {
+        width: u32::from(width),
+        height: u32::from(height),
+    });
 
     let mut image = DecodedImage::new(PixelFormat::BgrA32, width, height);
     let mut stage = ActiveStageBuilder {
@@ -319,7 +393,9 @@ async fn run(params: ConnectParams, backend: SessionBackend) -> Result<String> {
         let mut dirty = false;
         for output in outputs {
             match output {
-                ActiveStageOutput::ResponseFrame(bytes) => framed.write_all(&bytes).await.context("connection lost")?,
+                ActiveStageOutput::ResponseFrame(bytes) => {
+                    framed.write_all(&bytes).await.context("connection lost")?
+                }
                 ActiveStageOutput::GraphicsUpdate(rect) => {
                     copy_rect(&image, &rect, &frame);
                     dirty = true;
@@ -331,9 +407,13 @@ async fn run(params: ConnectParams, backend: SessionBackend) -> Result<String> {
                     let mut sequence = activation_factory.create();
                     let mut buffer = WriteBuf::new();
                     let (new_size, share_id, chunk_size, server_pointer, software_pointer) = loop {
-                        ironrdp_tokio::single_sequence_step(&mut framed, &mut sequence, &mut buffer)
-                            .await
-                            .context("the session could not be re-activated")?;
+                        ironrdp_tokio::single_sequence_step(
+                            &mut framed,
+                            &mut sequence,
+                            &mut buffer,
+                        )
+                        .await
+                        .context("the session could not be re-activated")?;
                         if let ConnectionActivationState::Finalized {
                             desktop_size,
                             share_id,
@@ -343,15 +423,32 @@ async fn run(params: ConnectParams, backend: SessionBackend) -> Result<String> {
                             ..
                         } = sequence.connection_activation_state()
                         {
-                            break (desktop_size, share_id, static_channel_chunk_size, enable_server_pointer, pointer_software_rendering);
+                            break (
+                                desktop_size,
+                                share_id,
+                                static_channel_chunk_size,
+                                enable_server_pointer,
+                                pointer_software_rendering,
+                            );
                         }
                     };
-                    stage.reactivate(io_channel_id, user_channel_id, share_id, server_pointer, software_pointer, chunk_size);
+                    stage.reactivate(
+                        io_channel_id,
+                        user_channel_id,
+                        share_id,
+                        server_pointer,
+                        software_pointer,
+                        chunk_size,
+                    );
                     width = new_size.width;
                     height = new_size.height;
                     image = DecodedImage::new(PixelFormat::BgrA32, width, height);
-                    *frame.lock().unwrap() = rdm_session::FrameBuffer::new(u32::from(width), u32::from(height));
-                    let _ = events.send(SessionEvent::Connected { width: u32::from(width), height: u32::from(height) });
+                    *frame.lock().unwrap() =
+                        rdm_session::FrameBuffer::new(u32::from(width), u32::from(height));
+                    let _ = events.send(SessionEvent::Connected {
+                        width: u32::from(width),
+                        height: u32::from(height),
+                    });
                     dirty = true;
                     // Outputs after this one belonged to the old activation.
                     break;
@@ -390,17 +487,30 @@ fn to_operation(event: InputEvent) -> Operation {
                 MouseButton::Middle => RdpButton::Middle,
                 MouseButton::Right => RdpButton::Right,
             };
-            if pressed { Operation::MouseButtonPressed(button) } else { Operation::MouseButtonReleased(button) }
+            if pressed {
+                Operation::MouseButtonPressed(button)
+            } else {
+                Operation::MouseButtonReleased(button)
+            }
         }
-        InputEvent::Wheel { vertical, delta } => {
-            Operation::WheelRotations(WheelRotations { is_vertical: vertical, rotation_units: delta })
-        }
+        InputEvent::Wheel { vertical, delta } => Operation::WheelRotations(WheelRotations {
+            is_vertical: vertical,
+            rotation_units: delta,
+        }),
         InputEvent::Key { scancode, pressed } => {
             let scancode = Scancode::from_u16(scancode);
-            if pressed { Operation::KeyPressed(scancode) } else { Operation::KeyReleased(scancode) }
+            if pressed {
+                Operation::KeyPressed(scancode)
+            } else {
+                Operation::KeyReleased(scancode)
+            }
         }
         InputEvent::Unicode { ch, pressed } => {
-            if pressed { Operation::UnicodeKeyPressed(ch) } else { Operation::UnicodeKeyReleased(ch) }
+            if pressed {
+                Operation::UnicodeKeyPressed(ch)
+            } else {
+                Operation::UnicodeKeyReleased(ch)
+            }
         }
     }
 }
@@ -439,19 +549,27 @@ mod tests {
 
     #[test]
     fn network_failures_are_told_apart_from_refusals() {
-        let reset = anyhow::Error::from(std::io::Error::from(std::io::ErrorKind::ConnectionReset)).context("connection lost");
+        let reset = anyhow::Error::from(std::io::Error::from(std::io::ErrorKind::ConnectionReset))
+            .context("connection lost");
         assert!(is_network_failure(&reset));
         let unreachable = anyhow::anyhow!("no route").context("could not reach host:3389");
         assert!(is_network_failure(&unreachable));
         // A rejected certificate surfaces as an I/O error too, but trying again will not help.
-        let certificate = anyhow::Error::from(std::io::Error::new(std::io::ErrorKind::InvalidData, "bad certificate"));
+        let certificate = anyhow::Error::from(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "bad certificate",
+        ));
         assert!(!is_network_failure(&certificate));
-        assert!(!is_network_failure(&anyhow::anyhow!("STATUS_LOGON_FAILURE").context("sign-in failed")));
+        assert!(!is_network_failure(
+            &anyhow::anyhow!("STATUS_LOGON_FAILURE").context("sign-in failed")
+        ));
     }
 
     #[test]
     fn logon_failure_is_explained_and_keeps_its_code() {
-        let text = describe_failure("sign-in failed: [CredSSP] status is STATUS_LOGON_FAILURE [0xc000006d]");
+        let text = describe_failure(
+            "sign-in failed: [CredSSP] status is STATUS_LOGON_FAILURE [0xc000006d]",
+        );
         assert!(text.starts_with("The server rejected the user name or password."));
         assert!(text.contains("DOMAIN\\user"));
         assert!(text.ends_with("(STATUS_LOGON_FAILURE)"));
@@ -459,7 +577,10 @@ mod tests {
 
     #[test]
     fn unknown_failures_pass_through_unchanged() {
-        assert_eq!(describe_failure("could not reach host:3389"), "could not reach host:3389");
+        assert_eq!(
+            describe_failure("could not reach host:3389"),
+            "could not reach host:3389"
+        );
     }
 
     #[test]

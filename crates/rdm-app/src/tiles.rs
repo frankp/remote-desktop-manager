@@ -20,7 +20,12 @@ impl TileGrid {
     pub fn new(width: u32, height: u32) -> Self {
         let cols = width.div_ceil(TILE);
         let rows = height.div_ceil(TILE);
-        Self { width, height, cols, images: vec![None; (cols * rows) as usize] }
+        Self {
+            width,
+            height,
+            cols,
+            images: vec![None; (cols * rows) as usize],
+        }
     }
 
     /// True once every tile has a picture.
@@ -34,7 +39,12 @@ impl TileGrid {
         let row = index as u32 / self.cols;
         let x = col * TILE;
         let y = row * TILE;
-        Rect { x, y, width: TILE.min(self.width - x), height: TILE.min(self.height - y) }
+        Rect {
+            x,
+            y,
+            width: TILE.min(self.width - x),
+            height: TILE.min(self.height - y),
+        }
     }
 
     /// Indexes of the tiles the given areas touch, each once, in order.
@@ -52,12 +62,19 @@ impl TileGrid {
                 }
             }
         }
-        hit.iter().enumerate().filter_map(|(index, &touched)| touched.then_some(index)).collect()
+        hit.iter()
+            .enumerate()
+            .filter_map(|(index, &touched)| touched.then_some(index))
+            .collect()
     }
 
     /// Copies tile `index` out of the frame as a new GPU image; returns the image it
     /// replaced, which must be dropped from the GPU at the next paint, and the bytes copied.
-    pub fn refresh(&mut self, index: usize, frame: &FrameBuffer) -> (Option<Arc<RenderImage>>, usize) {
+    pub fn refresh(
+        &mut self,
+        index: usize,
+        frame: &FrameBuffer,
+    ) -> (Option<Arc<RenderImage>>, usize) {
         let rect = self.tile_rect(index);
         let stride = frame.width as usize * 4;
         let mut pixels = Vec::with_capacity((rect.width * rect.height * 4) as usize);
@@ -67,8 +84,12 @@ impl TileGrid {
         }
         let bytes = pixels.len();
         // GPUI's RenderImage holds BGRA bytes, which is what the backend decodes to.
-        let Some(buffer) = image::RgbaImage::from_raw(rect.width, rect.height, pixels) else { return (None, 0) };
-        let image = Arc::new(RenderImage::new(smallvec::smallvec![image::Frame::new(buffer)]));
+        let Some(buffer) = image::RgbaImage::from_raw(rect.width, rect.height, pixels) else {
+            return (None, 0);
+        };
+        let image = Arc::new(RenderImage::new(smallvec::smallvec![image::Frame::new(
+            buffer
+        )]));
         (self.images[index].replace(image), bytes)
     }
 
@@ -95,21 +116,82 @@ mod tests {
     fn edge_tiles_are_cut_to_the_frame() {
         let grid = TileGrid::new(600, 300);
         // 3 columns (256, 256, 88) by 2 rows (256, 44).
-        assert_eq!(grid.tile_rect(2), Rect { x: 512, y: 0, width: 88, height: TILE });
-        assert_eq!(grid.tile_rect(5), Rect { x: 512, y: 256, width: 88, height: 44 });
+        assert_eq!(
+            grid.tile_rect(2),
+            Rect {
+                x: 512,
+                y: 0,
+                width: 88,
+                height: TILE
+            }
+        );
+        assert_eq!(
+            grid.tile_rect(5),
+            Rect {
+                x: 512,
+                y: 256,
+                width: 88,
+                height: 44
+            }
+        );
     }
 
     #[test]
     fn damage_maps_to_the_tiles_it_touches() {
         let grid = TileGrid::new(600, 300);
-        assert_eq!(grid.touched(&[Rect { x: 10, y: 10, width: 5, height: 5 }]), [0]);
+        assert_eq!(
+            grid.touched(&[Rect {
+                x: 10,
+                y: 10,
+                width: 5,
+                height: 5
+            }]),
+            [0]
+        );
         // Straddles the first column boundary and both rows.
-        assert_eq!(grid.touched(&[Rect { x: 250, y: 250, width: 10, height: 10 }]), [0, 1, 3, 4]);
+        assert_eq!(
+            grid.touched(&[Rect {
+                x: 250,
+                y: 250,
+                width: 10,
+                height: 10
+            }]),
+            [0, 1, 3, 4]
+        );
         // Ends exactly on a boundary: the next tile is not touched.
-        assert_eq!(grid.touched(&[Rect { x: 0, y: 0, width: 256, height: 256 }]), [0]);
+        assert_eq!(
+            grid.touched(&[Rect {
+                x: 0,
+                y: 0,
+                width: 256,
+                height: 256
+            }]),
+            [0]
+        );
         // Overlapping areas are counted once; anything past the frame is ignored.
-        let damage = [Rect { x: 0, y: 0, width: 20, height: 20 }, Rect { x: 5, y: 5, width: 9000, height: 1 }];
+        let damage = [
+            Rect {
+                x: 0,
+                y: 0,
+                width: 20,
+                height: 20,
+            },
+            Rect {
+                x: 5,
+                y: 5,
+                width: 9000,
+                height: 1,
+            },
+        ];
         assert_eq!(grid.touched(&damage), [0, 1, 2]);
-        assert!(grid.touched(&[Rect { x: 700, y: 0, width: 10, height: 10 }]).is_empty());
+        assert!(
+            grid.touched(&[Rect {
+                x: 700,
+                y: 0,
+                width: 10,
+                height: 10
+            }])
+            .is_empty()
+        );
     }
 }
