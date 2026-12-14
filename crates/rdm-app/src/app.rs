@@ -202,6 +202,21 @@ fn runtime() -> &'static tokio::runtime::Runtime {
     RUNTIME.get_or_init(|| tokio::runtime::Runtime::new().expect("tokio runtime"))
 }
 
+/// A newer version that was found, and how far installing it has got.
+struct Update {
+    offer: crate::updater::Offer,
+    state: UpdateState,
+    /// Whether its dialog is open.
+    dialog: bool,
+}
+
+enum UpdateState {
+    Available,
+    /// Downloading, from 0 to 1.
+    Downloading(f32),
+    Failed(String),
+}
+
 /// One file's outcome in the import report.
 struct ImportLine {
     file: String,
@@ -293,6 +308,7 @@ pub struct RdmApp {
     confirm_delete: Option<String>,
     /// What the last import did, file by file, shown until dismissed.
     import_report: Option<Vec<ImportLine>>,
+    update: Option<Update>,
     palette: Option<Palette>,
     /// Holds keyboard focus when nothing else does, so app shortcuts always work.
     focus: FocusHandle,
@@ -479,6 +495,7 @@ impl RdmApp {
             sign_in: None,
             confirm_delete: None,
             import_report: None,
+            update: None,
             palette: None,
             focus: cx.focus_handle(),
             transient: Vec::new(),
@@ -504,6 +521,7 @@ impl RdmApp {
         })
         .detach();
         theme::apply(this.library.theme, window, cx);
+        this.watch_for_updates(cx);
         if cfg!(debug_assertions) && !load_failed {
             this.run_test_hooks(window, cx);
         }
@@ -671,8 +689,146 @@ impl RdmApp {
         self.sign_in = None;
         self.confirm_delete = None;
         self.import_report = None;
+        if let Some(update) = self.update.as_mut() {
+            update.dialog = false;
+        }
         self.restore_focus(window, cx);
         cx.notify();
+    }
+
+    // ---- Updates ----
+
+    /// Checks for a new version soon after start-up and then once a day, in builds that
+    /// know where to look.
+    fn watch_for_updates(&mut self, cx: &mut Context<Self>) {
+        let Some(feed) = crate::updater::feed() else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_secs(5))
+                .await;
+            loop {
+                let feed = feed.clone();
+                let checked = runtime()
+                    .spawn(async move {
+                        let install = crate::updater::Install::detect();
+                        crate::updater::check(&feed, &install).await
+                    })
+                    .await;
+                match checked {
+                    Ok(Ok(Some(offer))) => {
+                        if this
+                            .update(cx, |this, cx| this.offer_update(offer, cx))
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                    Ok(Ok(None)) => tracing::debug!("up to date"),
+                    Ok(Err(error)) => tracing::info!(?error, "could not check for updates"),
+                    Err(error) => tracing::info!(?error, "update check stopped"),
+                }
+                cx.background_executor()
+                    .timer(std::time::Duration::from_secs(24 * 60 * 60))
+                    .await;
+            }
+        })
+        .detach();
+    }
+
+    fn offer_update(&mut self, offer: crate::updater::Offer, cx: &mut Context<Self>) {
+        // Keep an install in progress, or an offer already shown, for the same version.
+        if let Some(update) = &self.update {
+            if update.offer.manifest.version == offer.manifest.version {
+                return;
+            }
+        }
+        let dialog = cfg!(debug_assertions) && std::env::var_os("RDM_TEST_UPDATE_DIALOG").is_some();
+        self.update = Some(Update {
+            offer,
+            state: UpdateState::Available,
+            dialog,
+        });
+        cx.notify();
+        if cfg!(debug_assertions) && std::env::var_os("RDM_TEST_UPDATE_INSTALL").is_some() {
+            self.install_update(cx);
+        }
+    }
+
+    fn show_update(&mut self, cx: &mut Context<Self>) {
+        if let Some(update) = self.update.as_mut() {
+            update.dialog = true;
+            cx.notify();
+        }
+    }
+
+    /// Downloads, verifies and installs the update, then restarts into it.
+    fn install_update(&mut self, cx: &mut Context<Self>) {
+        let Some(update) = self.update.as_mut() else {
+            return;
+        };
+        if matches!(update.state, UpdateState::Downloading(_)) {
+            return;
+        }
+        update.state = UpdateState::Downloading(0.);
+        cx.notify();
+        let offer = update.offer.clone();
+        let (progress_tx, progress_rx) = flume::unbounded::<f32>();
+        // Shows download progress until the download ends and drops the sender.
+        cx.spawn(async move |this, cx| {
+            while let Ok(fraction) = progress_rx.recv_async().await {
+                let still_open = this.update(cx, |this, cx| {
+                    if let Some(Update {
+                        state: UpdateState::Downloading(shown),
+                        ..
+                    }) = this.update.as_mut()
+                    {
+                        *shown = fraction;
+                        cx.notify();
+                    }
+                });
+                if still_open.is_err() {
+                    return;
+                }
+            }
+        })
+        .detach();
+        cx.spawn(async move |this, cx| {
+            let installed = runtime()
+                .spawn(async move {
+                    let install = crate::updater::Install::detect();
+                    let bytes = crate::updater::download(&offer, &move |fraction| {
+                        let _ = progress_tx.send(fraction);
+                    })
+                    .await?;
+                    let target = install.clone();
+                    tokio::task::spawn_blocking(move || crate::updater::install(&target, &bytes))
+                        .await??;
+                    anyhow::Ok(install)
+                })
+                .await
+                .map_err(anyhow::Error::from)
+                .and_then(|result| result);
+            this.update(cx, |this, cx| match installed {
+                Ok(install) => {
+                    tracing::info!("update installed; restarting");
+                    if let Err(error) = crate::updater::relaunch(&install) {
+                        tracing::warn!(?error, "could not restart by itself");
+                    }
+                    cx.quit();
+                }
+                Err(error) => {
+                    tracing::warn!(?error, "update failed");
+                    if let Some(update) = this.update.as_mut() {
+                        update.state = UpdateState::Failed(format!("{error:#}"));
+                    }
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     // ---- Quick-connect palette ----
@@ -1714,6 +1870,7 @@ impl RdmApp {
                             .flex()
                             .justify_end()
                             .gap_2()
+                            .children(self.render_update_button(cx))
                             .child(themes)
                             .child(new_connection),
                     ),
@@ -3164,6 +3321,175 @@ impl RdmApp {
         )
     }
 
+    /// The title bar's sign that a new version is waiting.
+    fn render_update_button(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let update = self.update.as_ref()?;
+        let c = theme::colors(cx);
+        let label = match update.state {
+            UpdateState::Downloading(fraction) => format!("Updating… {:.0}%", fraction * 100.),
+            _ => "Update available".to_owned(),
+        };
+        Some(
+            button("update-available", label, Kind::Plain, &c)
+                .h(px(26.))
+                .border_color(c.accent)
+                .text_color(c.accent)
+                // A press in the title bar would otherwise start moving the window.
+                .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+                .on_click(cx.listener(|this, _, _, cx| this.show_update(cx))),
+        )
+    }
+
+    fn render_update(&self, update: &Update, cx: &mut Context<Self>) -> impl IntoElement {
+        let c = theme::colors(cx);
+        let manifest = &update.offer.manifest;
+        let can_install = update.offer.asset.is_some();
+        let busy = matches!(update.state, UpdateState::Downloading(_));
+        let sessions = self.tabs.len();
+        let mut body = div()
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .px(px(18.))
+            .py(px(16.))
+            .child(div().text_color(c.text2).child(format!(
+                "You have version {}.",
+                crate::updater::CURRENT_VERSION
+            )));
+        if !manifest.notes.is_empty() {
+            body = body.child(
+                div()
+                    .id("update-notes")
+                    .max_h(px(220.))
+                    .overflow_y_scroll()
+                    .p(px(12.))
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(c.line)
+                    .bg(c.bg)
+                    .text_size(px(12.))
+                    .line_height(px(18.))
+                    .text_color(c.text)
+                    .children(
+                        manifest
+                            .notes
+                            .lines()
+                            .map(|line| div().min_h(px(18.)).child(line.to_owned())),
+                    ),
+            );
+        }
+        if !can_install {
+            body = body.child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(c.mute)
+                    .line_height(px(17.))
+                    .child("This copy can't update itself: it was installed from a package, or there is no update file for this computer yet. Download the new version from the release page."),
+            );
+        } else if sessions > 0 {
+            body = body.child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(c.warn)
+                    .child(match sessions {
+                        1 => "Installing closes your open session.".to_owned(),
+                        n => format!("Installing closes your {n} open sessions."),
+                    }),
+            );
+        }
+        match &update.state {
+            UpdateState::Downloading(fraction) => {
+                body = body.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(c.text2)
+                                .child(format!("Downloading… {:.0}%", fraction * 100.)),
+                        )
+                        .child(
+                            div().h(px(4.)).rounded(px(2.)).bg(c.line).child(
+                                div()
+                                    .h_full()
+                                    .rounded(px(2.))
+                                    .bg(c.accent)
+                                    .w(relative(fraction.clamp(0., 1.))),
+                            ),
+                        ),
+                );
+            }
+            UpdateState::Failed(error) => {
+                body = body.child(
+                    div()
+                        .text_size(px(12.))
+                        .line_height(px(17.))
+                        .text_color(c.danger)
+                        .child(format!("The update was not installed: {error}")),
+                );
+            }
+            UpdateState::Available => {}
+        }
+        let page = manifest.page.clone();
+        let footer = div()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .px(px(18.))
+            .py(px(12.))
+            .border_t_1()
+            .border_color(c.line)
+            .when(!page.is_empty() && can_install, |el| {
+                let page = page.clone();
+                el.child(
+                    button("update-page", "Release page", Kind::Plain, &c)
+                        .on_click(move |_, _, cx| cx.open_url(&page)),
+                )
+            })
+            .child(div().flex_1())
+            .child(
+                button("update-later", "Later", Kind::Plain, &c)
+                    .on_click(cx.listener(|this, _, window, cx| this.close_dialogs(window, cx))),
+            )
+            .child(if can_install {
+                button(
+                    "update-install",
+                    if busy {
+                        "Installing…"
+                    } else {
+                        "Install and restart"
+                    },
+                    Kind::Primary,
+                    &c,
+                )
+                .when(busy, |el| el.opacity(0.6))
+                .on_click(cx.listener(|this, _, _, cx| this.install_update(cx)))
+            } else {
+                button("update-download", "Open download page", Kind::Primary, &c)
+                    .on_click(move |_, _, cx| cx.open_url(&page))
+            });
+        modal(
+            &c,
+            None,
+            card("update", 460., &c)
+                .child(
+                    div()
+                        .px(px(18.))
+                        .py(px(14.))
+                        .border_b_1()
+                        .border_color(c.line)
+                        .text_size(px(15.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(c.strong)
+                        .child(format!("Version {} is available", manifest.version)),
+                )
+                .child(body)
+                .child(footer),
+        )
+    }
+
     fn render_import_report(
         &self,
         report: &[ImportLine],
@@ -3546,6 +3872,8 @@ impl Render for RdmApp {
                     el.child(self.render_sign_in(sign_in, cx))
                 } else if let Some(report) = &self.import_report {
                     el.child(self.render_import_report(report, cx))
+                } else if let Some(update) = self.update.as_ref().filter(|u| u.dialog) {
+                    el.child(self.render_update(update, cx))
                 } else {
                     el
                 }

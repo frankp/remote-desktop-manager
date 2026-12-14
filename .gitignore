@@ -1,2 +1,6 @@
 target/
 .DS_Store
+
+# Update-signing secret keys never belong in the repository.
+*.key
+/dist/

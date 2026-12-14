@@ -1,0 +1,133 @@
+# Builds the installers for a version tag and publishes them, with the signed update
+# manifest the app checks, as a GitHub Release.
+#
+#   1. Set the version in crates/rdm-app/Cargo.toml and commit.
+#   2. git tag -a v0.2.0 -m "Release notes shown in the app's update dialog"
+#   3. git push origin v0.2.0
+#
+# Needs the repository secret RDM_UPDATE_KEY: the contents of the update-signing secret
+# key (see crates/rdm-release). Optional, for later: MACOS_SIGNING_IDENTITY and the
+# certificate import step for Developer ID signing.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  # Built into the app: where it looks for new versions.
+  RDM_UPDATE_FEED: https://github.com/${{ github.repository }}/releases/latest/download/latest.json
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: version
+        name: Check the tag matches the app's version
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' crates/rdm-app/Cargo.toml | head -1)
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match version $version in crates/rdm-app/Cargo.toml"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  macos:
+    needs: version
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+      - name: Build the app and disk image
+        run: packaging/macos/build.sh
+        env:
+          MACOS_SIGNING_IDENTITY: ${{ secrets.MACOS_SIGNING_IDENTITY }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos
+          path: |
+            dist/*.dmg
+            dist/*.app.tar.gz
+
+  linux:
+    needs: version
+    strategy:
+      matrix:
+        # The oldest Ubuntu built on is the oldest the packages run on.
+        runner: [ubuntu-22.04, ubuntu-22.04-arm]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install build packages
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq pkg-config libxkbcommon-dev libxkbcommon-x11-dev \
+            libwayland-dev libx11-xcb-dev libxcb1-dev libfontconfig-dev libfreetype-dev \
+            libvulkan-dev libdbus-1-dev libzstd-dev libssl-dev file
+      - name: Build the .deb and AppImage
+        run: packaging/linux/build.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-${{ matrix.runner }}
+          path: |
+            dist/*.deb
+            dist/*.AppImage
+
+  publish:
+    needs: [version, macos, linux]
+    runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install build packages
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq pkg-config libdbus-1-dev
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Sign the update files
+        env:
+          RDM_UPDATE_KEY: ${{ secrets.RDM_UPDATE_KEY }}
+        run: |
+          if [ -z "$RDM_UPDATE_KEY" ]; then
+            echo "::error::the RDM_UPDATE_KEY secret is not set"
+            exit 1
+          fi
+          cargo run --release --locked -p rdm-release -- sign "$VERSION" \
+            dist/*.app.tar.gz dist/*.AppImage
+          # Check each signature against the key built into the app before publishing.
+          for file in dist/*.app.tar.gz dist/*.AppImage; do
+            cargo run --release --locked -p rdm-release -- verify packaging/update.pub "$VERSION" "$file"
+          done
+      - name: Write the update manifest
+        run: |
+          # The tag's message is the release notes.
+          git tag -l --format='%(contents)' "$GITHUB_REF_NAME" > notes.txt
+          base="https://github.com/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME"
+          page="https://github.com/$GITHUB_REPOSITORY/releases/tag/$GITHUB_REF_NAME"
+          cargo run --release --locked -p rdm-release -- manifest "$VERSION" "$base" "$page" notes.txt dist/latest.json \
+            macos-universal=dist/rdm-$VERSION-macos-universal.app.tar.gz \
+            linux-x86_64-appimage=dist/rdm-$VERSION-linux-x86_64.AppImage \
+            linux-aarch64-appimage=dist/rdm-$VERSION-linux-aarch64.AppImage
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --notes-file notes.txt \
+            dist/*.dmg dist/*.app.tar.gz dist/*.deb dist/*.AppImage dist/latest.json

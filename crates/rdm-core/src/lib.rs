@@ -2,6 +2,7 @@
 
 pub mod rdp_file;
 pub mod secrets;
+pub mod update;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};

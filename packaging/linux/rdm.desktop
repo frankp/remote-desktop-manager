@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Remote Desktop Manager
+Comment=Remote desktop connection manager (RDP)
+Exec=rdm
+Icon=rdm
+Terminal=false
+Categories=Network;RemoteAccess;
+Keywords=rdp;remote;desktop;
+StartupWMClass=rdm

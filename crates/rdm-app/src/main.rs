@@ -4,6 +4,7 @@ mod keymap;
 mod session_view;
 mod theme;
 mod tiles;
+mod updater;
 
 use gpui_kit::*;
 
