@@ -2,7 +2,7 @@
 
 pub mod secrets;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result};
@@ -39,6 +39,93 @@ pub struct Connection {
     pub favorite: bool,
     #[serde(default)]
     pub keyboard: KeyboardMode,
+    /// Settings taken from the group instead of the values above. Ignored when ungrouped.
+    #[serde(default)]
+    pub inherit: BTreeSet<Setting>,
+}
+
+/// A setting a connection can take from its group.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Setting {
+    /// User name, domain and password.
+    Account,
+    /// Whether the desktop follows the window size.
+    Display,
+    Clipboard,
+    Keyboard,
+    Reconnect,
+}
+
+impl Setting {
+    pub const ALL: [Setting; 5] = [
+        Setting::Account,
+        Setting::Display,
+        Setting::Clipboard,
+        Setting::Keyboard,
+        Setting::Reconnect,
+    ];
+}
+
+/// Settings shared by every connection in a group that does not set its own.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupSettings {
+    /// Empty means "ask when connecting".
+    #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub domain: Option<String>,
+    #[serde(default = "yes")]
+    pub resize_with_window: bool,
+    #[serde(default = "yes")]
+    pub share_clipboard: bool,
+    #[serde(default)]
+    pub keyboard: KeyboardMode,
+    #[serde(default = "yes")]
+    pub auto_reconnect: bool,
+}
+
+impl Default for GroupSettings {
+    fn default() -> Self {
+        Self {
+            username: String::new(),
+            domain: None,
+            resize_with_window: true,
+            share_clipboard: true,
+            keyboard: KeyboardMode::Characters,
+            auto_reconnect: true,
+        }
+    }
+}
+
+impl GroupSettings {
+    pub fn account(&self) -> String {
+        join_account(&self.username, self.domain.as_deref())
+    }
+
+    pub fn set_account(&mut self, account: &str) {
+        (self.domain, self.username) = split_account(account);
+    }
+}
+
+fn join_account(username: &str, domain: Option<&str>) -> String {
+    match domain {
+        Some(domain) if !domain.is_empty() => format!("{domain}\\{username}"),
+        _ => username.to_owned(),
+    }
+}
+
+/// Splits `DOMAIN\user` into its parts.
+fn split_account(account: &str) -> (Option<String>, String) {
+    match account.trim().split_once('\\') {
+        Some((domain, user)) => (Some(domain.to_owned()), user.to_owned()),
+        None => (None, account.trim().to_owned()),
+    }
+}
+
+/// The keychain entry for a group's shared password.
+pub fn group_password_key(group: &str) -> String {
+    format!("group:{group}")
 }
 
 /// How typing reaches the remote computer.
@@ -75,6 +162,7 @@ impl Connection {
             last_connected: None,
             favorite: false,
             keyboard: KeyboardMode::Characters,
+            inherit: Setting::ALL.into_iter().collect(),
         }
     }
 
@@ -85,24 +173,32 @@ impl Connection {
 
     /// `DOMAIN\user`, or just the user name without a domain.
     pub fn account(&self) -> String {
-        match &self.domain {
-            Some(domain) if !domain.is_empty() => format!("{domain}\\{}", self.username),
-            _ => self.username.clone(),
-        }
+        join_account(&self.username, self.domain.as_deref())
     }
 
     /// Splits `DOMAIN\user` into its parts and stores them.
     pub fn set_account(&mut self, account: &str) {
-        match account.trim().split_once('\\') {
-            Some((domain, user)) => {
-                self.domain = Some(domain.to_owned());
-                self.username = user.to_owned();
-            }
-            None => {
-                self.domain = None;
-                self.username = account.trim().to_owned();
-            }
-        }
+        (self.domain, self.username) = split_account(account);
+    }
+
+    /// Whether this connection takes the setting from its group.
+    pub fn inherits(&self, setting: Setting) -> bool {
+        !self.group.is_empty() && self.inherit.contains(&setting)
+    }
+
+    /// The settings whose values are the app's defaults, which is what an ungrouped
+    /// connection keeps marked as inherited so that joining a group picks up its settings.
+    pub fn default_valued(&self) -> BTreeSet<Setting> {
+        Setting::ALL
+            .into_iter()
+            .filter(|setting| match setting {
+                Setting::Account => self.username.is_empty(),
+                Setting::Display => self.resize_with_window,
+                Setting::Clipboard => self.share_clipboard,
+                Setting::Keyboard => self.keyboard == KeyboardMode::Characters,
+                Setting::Reconnect => self.auto_reconnect,
+            })
+            .collect()
     }
 }
 
@@ -188,7 +284,7 @@ pub enum ThemeChoice {
 }
 
 /// Everything the app persists except passwords, as one JSON file.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Library {
     #[serde(default)]
     pub theme: ThemeChoice,
@@ -199,10 +295,34 @@ pub struct Library {
     pub trusted_certificates: BTreeMap<String, String>,
     /// Groups shown collapsed in the sidebar.
     #[serde(default)]
-    pub collapsed_groups: std::collections::BTreeSet<String>,
+    pub collapsed_groups: BTreeSet<String>,
     /// Colour per group name. Ungrouped connections have none.
     #[serde(default)]
     pub group_colors: BTreeMap<String, TagColor>,
+    /// Settings per group name.
+    #[serde(default)]
+    pub groups: BTreeMap<String, GroupSettings>,
+    /// File format version, for converting older files when they load.
+    #[serde(default)]
+    pub version: u32,
+}
+
+/// Version 1 added group settings.
+const LIBRARY_VERSION: u32 = 1;
+
+impl Default for Library {
+    /// An empty library in the current format.
+    fn default() -> Self {
+        Self {
+            theme: ThemeChoice::default(),
+            connections: Vec::new(),
+            trusted_certificates: BTreeMap::new(),
+            collapsed_groups: BTreeSet::new(),
+            group_colors: BTreeMap::new(),
+            groups: BTreeMap::new(),
+            version: LIBRARY_VERSION,
+        }
+    }
 }
 
 impl Library {
@@ -220,8 +340,12 @@ impl Library {
     /// Loads the library; a missing file is an empty library.
     pub fn load(path: &Path) -> Result<Self> {
         match std::fs::read_to_string(path) {
-            Ok(text) => serde_json::from_str(&text)
-                .with_context(|| format!("{} is not a valid library", path.display())),
+            Ok(text) => {
+                let mut library: Library = serde_json::from_str(&text)
+                    .with_context(|| format!("{} is not a valid library", path.display()))?;
+                library.upgrade();
+                Ok(library)
+            }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
             Err(error) => Err(error).with_context(|| format!("could not read {}", path.display())),
         }
@@ -236,6 +360,82 @@ impl Library {
         std::fs::write(&temporary, serde_json::to_string_pretty(self)?)?;
         std::fs::rename(&temporary, path)
             .with_context(|| format!("could not write {}", path.display()))
+    }
+
+    /// Converts a library written by an older version of the app.
+    fn upgrade(&mut self) {
+        if self.version < 1 {
+            // Before group settings, every value was the connection's own. Values left at the
+            // default now come from the group, which, with no group settings yet, are the same
+            // defaults: nothing changes until a group is given settings.
+            for connection in &mut self.connections {
+                connection.inherit = connection.default_valued();
+            }
+        }
+        self.version = LIBRARY_VERSION;
+    }
+
+    /// The connection with its group's settings filled in where it takes them from the group.
+    pub fn resolved(&self, connection: &Connection) -> Connection {
+        let mut resolved = connection.clone();
+        if connection.group.is_empty() {
+            return resolved;
+        }
+        let group = self
+            .groups
+            .get(&connection.group)
+            .cloned()
+            .unwrap_or_default();
+        for setting in &connection.inherit {
+            match setting {
+                Setting::Account => {
+                    resolved.username = group.username.clone();
+                    resolved.domain = group.domain.clone();
+                }
+                Setting::Display => resolved.resize_with_window = group.resize_with_window,
+                Setting::Clipboard => resolved.share_clipboard = group.share_clipboard,
+                Setting::Keyboard => resolved.keyboard = group.keyboard,
+                Setting::Reconnect => resolved.auto_reconnect = group.auto_reconnect,
+            }
+        }
+        resolved
+    }
+
+    /// The keychain entry holding the password a connection signs in with: the group's when
+    /// it takes its account from the group, otherwise its own.
+    pub fn password_key(&self, connection: &Connection) -> String {
+        if connection.inherits(Setting::Account) {
+            group_password_key(&connection.group)
+        } else {
+            connection.id.clone()
+        }
+    }
+
+    /// Renames a group everywhere it is used. Fails if the new name is already a group.
+    pub fn rename_group(&mut self, from: &str, to: &str) -> Result<()> {
+        if from == to {
+            return Ok(());
+        }
+        anyhow::ensure!(!to.is_empty(), "A group needs a name.");
+        anyhow::ensure!(
+            !self.connections.iter().any(|c| c.group == to) && !self.groups.contains_key(to),
+            "There is already a group named \"{to}\"."
+        );
+        for connection in &mut self.connections {
+            if connection.group == from {
+                connection.group = to.to_owned();
+            }
+        }
+        if let Some(settings) = self.groups.remove(from) {
+            self.groups.insert(to.to_owned(), settings);
+        }
+        if let Some(color) = self.group_colors.remove(from) {
+            self.group_colors.insert(to.to_owned(), color);
+        }
+        if self.collapsed_groups.remove(from) {
+            self.collapsed_groups.insert(to.to_owned());
+        }
+        Ok(())
     }
 
     pub fn get(&self, id: &str) -> Option<&Connection> {
@@ -336,6 +536,7 @@ mod tests {
         let mut sql = Connection::new("sql-primary", "sql.example");
         sql.group = "Production".into();
         sql.set_account("CORP\\admin");
+        sql.inherit.remove(&Setting::Account);
         let mut web = Connection::new("Web-01", "web.example");
         web.group = "Production".into();
         let loose = Connection::new("laptop", "10.0.0.5");
@@ -376,7 +577,104 @@ mod tests {
         assert_eq!(library.theme, ThemeChoice::System);
         assert!(!library.connections[0].favorite);
         assert_eq!(library.connections[0].keyboard, KeyboardMode::Characters);
+        assert_eq!(library.version, LIBRARY_VERSION);
         assert!(library.group_colors.is_empty());
+    }
+
+    #[test]
+    fn older_files_take_default_values_from_the_group_and_keep_their_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("library.json");
+        std::fs::write(
+            &path,
+            r#"{"connections":[{"id":"a","name":"n","host":"h","port":3389,"group":"G",
+                "username":"admin","share_clipboard":false}]}"#,
+        )
+        .unwrap();
+        let mut library = Library::load(&path).unwrap();
+        let connection = library.connections[0].clone();
+        assert!(!connection.inherits(Setting::Account));
+        assert!(!connection.inherits(Setting::Clipboard));
+        assert!(connection.inherits(Setting::Display));
+        // Nothing changes until the group is given settings.
+        assert_eq!(library.resolved(&connection), connection);
+        library.groups.insert(
+            "G".into(),
+            GroupSettings {
+                resize_with_window: false,
+                share_clipboard: true,
+                ..Default::default()
+            },
+        );
+        let resolved = library.resolved(&connection);
+        assert!(!resolved.resize_with_window, "inherited from the group");
+        assert!(!resolved.share_clipboard, "its own value");
+        assert_eq!(resolved.username, "admin");
+        // Saved files are not converted twice.
+        library.save(&path).unwrap();
+        let reloaded = Library::load(&path).unwrap();
+        assert_eq!(reloaded.connections[0].inherit, connection.inherit);
+    }
+
+    #[test]
+    fn group_accounts_come_with_the_group_password() {
+        let mut library = sample();
+        library
+            .groups
+            .insert("Production".into(), GroupSettings::default());
+        library
+            .groups
+            .get_mut("Production")
+            .unwrap()
+            .set_account("CORP\\svc");
+        let mut web = library
+            .connections
+            .iter()
+            .find(|c| c.name == "Web-01")
+            .unwrap()
+            .clone();
+        let resolved = library.resolved(&web);
+        assert_eq!(resolved.account(), "CORP\\svc");
+        assert_eq!(library.password_key(&web), group_password_key("Production"));
+        web.inherit.remove(&Setting::Account);
+        assert_eq!(library.password_key(&web), web.id);
+        // Ungrouped connections never inherit.
+        let loose = library
+            .connections
+            .iter()
+            .find(|c| c.group.is_empty())
+            .unwrap();
+        assert_eq!(library.password_key(loose), loose.id);
+    }
+
+    #[test]
+    fn renaming_a_group_moves_its_connections_settings_and_colour() {
+        let mut library = sample();
+        library.groups.insert(
+            "Production".into(),
+            GroupSettings {
+                auto_reconnect: false,
+                ..Default::default()
+            },
+        );
+        library.set_group_color("Production", Some(TagColor::Red));
+        library.rename_group("Production", "Prod").unwrap();
+        assert!(library.connections.iter().all(|c| c.group != "Production"));
+        assert_eq!(
+            library
+                .connections
+                .iter()
+                .filter(|c| c.group == "Prod")
+                .count(),
+            2
+        );
+        assert!(!library.groups["Prod"].auto_reconnect);
+        assert_eq!(library.group_colors["Prod"], TagColor::Red);
+        assert!(
+            library.rename_group("Prod", "Lab").is_err(),
+            "names must stay unique"
+        );
+        assert!(library.rename_group("Prod", "").is_err());
     }
 
     #[test]

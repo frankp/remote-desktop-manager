@@ -12,7 +12,10 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Icon, IconName, TitleBar};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use rdm_core::{Connection, KeyboardMode, Library, TagColor, ThemeChoice, secrets};
+use rdm_core::{
+    Connection, GroupSettings, KeyboardMode, Library, Setting, TagColor, ThemeChoice,
+    group_password_key, secrets,
+};
 use rdm_session::ConnectParams;
 
 use crate::session_view::{CertificateTrusted, RECONNECT_ATTEMPTS, Reconnect, SessionView, Status};
@@ -227,6 +230,13 @@ struct Editor {
     share_clipboard: bool,
     keyboard: KeyboardMode,
     auto_reconnect: bool,
+    /// Settings the connection takes from its group.
+    inherit: std::collections::BTreeSet<Setting>,
+    /// Set when the dialog edits a group's settings rather than a connection: the group's
+    /// name when the dialog opened. `name` then holds the (possibly new) group name.
+    group_target: Option<String>,
+    /// The group's colour, when editing a group.
+    color: Option<TagColor>,
     error: Option<String>,
 }
 
@@ -547,6 +557,12 @@ impl RdmApp {
                 ("delete", Some(id)) => self.ask_delete(&id, window, cx),
                 ("duplicate", Some(id)) => self.duplicate(&id, window, cx),
                 ("favorite", Some(id)) => self.toggle_favorite(&id, window, cx),
+                ("group", _) => self.edit_group(argument, window, cx),
+                ("general", _) => {
+                    if let Some(editor) = self.editor.as_mut() {
+                        editor.section = Section::General;
+                    }
+                }
                 // colour:<group>=<red|orange|…>
                 ("colour", _) => {
                     if let Some((group, name)) = argument.split_once('=') {
@@ -754,7 +770,8 @@ impl RdmApp {
         let Some(connection) = self.connection(connection_id).cloned() else {
             return;
         };
-        let saved = match secrets::password(&connection.id) {
+        let resolved = self.library.resolved(&connection);
+        let saved = match secrets::password(&self.library.password_key(&connection)) {
             Ok(saved) => saved,
             Err(error) => {
                 self.notice = Some(format!("The keychain could not be read: {error:#}"));
@@ -762,7 +779,7 @@ impl RdmApp {
             }
         };
         match saved {
-            Some(password) if !connection.username.is_empty() => {
+            Some(password) if !resolved.username.is_empty() => {
                 self.start_session(&connection, password, window, cx)
             }
             _ => self.ask_sign_in(connection_id, window, cx),
@@ -770,7 +787,10 @@ impl RdmApp {
     }
 
     fn ask_sign_in(&mut self, connection_id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(connection) = self.connection(connection_id).cloned() else {
+        let Some(connection) = self
+            .connection(connection_id)
+            .map(|c| self.library.resolved(c))
+        else {
             return;
         };
         let account = input(
@@ -823,9 +843,19 @@ impl RdmApp {
         };
         let account = sign_in.account.read(cx).value().to_string();
         let password = sign_in.password.read(cx).value().to_string();
-        connection.set_account(account.trim());
+        let resolved = self.library.resolved(&connection);
+        // Typing the group's own account keeps using the group's sign-in; any other account
+        // becomes this connection's own.
+        let uses_group =
+            connection.inherits(Setting::Account) && account.trim() == resolved.account();
+        if !uses_group {
+            connection.set_account(account.trim());
+            connection.inherit.remove(&Setting::Account);
+        }
         if sign_in.save {
-            if let Err(error) = secrets::set_password(&connection.id, &password) {
+            if let Err(error) =
+                secrets::set_password(&self.library.password_key(&connection), &password)
+            {
                 self.notice = Some(format!("The password could not be saved: {error:#}"));
             }
             self.library.upsert(connection.clone());
@@ -842,6 +872,7 @@ impl RdmApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let connection = &self.library.resolved(connection);
         // Ask for a desktop that fills the session area of the window as it is now, in device
         // pixels, so the picture is sharp on HiDPI displays.
         let scale = window.scale_factor().clamp(1., 3.);
@@ -976,7 +1007,9 @@ impl RdmApp {
 
     fn edit(&mut self, connection_id: Option<&str>, window: &mut Window, cx: &mut Context<Self>) {
         let existing = connection_id.and_then(|id| self.library.get(id)).cloned();
-        let c = existing.clone().unwrap_or_else(|| Connection::new("", ""));
+        let own = existing.clone().unwrap_or_else(|| Connection::new("", ""));
+        // Show the values in effect, so turning off "use the group's setting" starts from it.
+        let c = self.library.resolved(&own);
         let editor = Editor {
             id: existing.map(|c| c.id),
             section: Section::General,
@@ -1003,8 +1036,61 @@ impl RdmApp {
             share_clipboard: c.share_clipboard,
             keyboard: c.keyboard,
             auto_reconnect: c.auto_reconnect,
+            inherit: own.inherit.clone(),
+            group_target: None,
+            color: None,
             error: None,
         };
+        self.open_editor(editor, window, cx);
+    }
+
+    /// Opens the settings dialog for a group.
+    fn edit_group(&mut self, group: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if group.is_empty() {
+            return;
+        }
+        let settings = self.library.groups.get(group).cloned().unwrap_or_default();
+        let editor = Editor {
+            id: None,
+            section: Section::General,
+            name: input(window, cx, group, "Group name", false),
+            host: input(window, cx, "", "", false),
+            port: input(window, cx, "", "", false),
+            group: input(window, cx, "", "", false),
+            user: input(
+                window,
+                cx,
+                &settings.username,
+                "Leave empty to be asked",
+                false,
+            ),
+            domain: input(
+                window,
+                cx,
+                settings.domain.as_deref().unwrap_or_default(),
+                "Optional",
+                false,
+            ),
+            password: input(
+                window,
+                cx,
+                "",
+                "Leave empty to keep the saved password",
+                true,
+            ),
+            resize_with_window: settings.resize_with_window,
+            share_clipboard: settings.share_clipboard,
+            keyboard: settings.keyboard,
+            auto_reconnect: settings.auto_reconnect,
+            inherit: Default::default(),
+            group_target: Some(group.to_owned()),
+            color: self.library.group_colors.get(group).copied(),
+            error: None,
+        };
+        self.open_editor(editor, window, cx);
+    }
+
+    fn open_editor(&mut self, editor: Editor, window: &mut Window, cx: &mut Context<Self>) {
         for state in [
             &editor.name,
             &editor.host,
@@ -1014,11 +1100,16 @@ impl RdmApp {
             &editor.domain,
             &editor.password,
         ] {
-            cx.subscribe_in(state, window, |this, _, event: &InputEvent, window, cx| {
-                if matches!(event, InputEvent::PressEnter { .. }) {
-                    this.save_editor(false, window, cx);
-                }
-            })
+            cx.subscribe_in(
+                state,
+                window,
+                |this, _, event: &InputEvent, window, cx| match event {
+                    InputEvent::PressEnter { .. } => this.save_editor(false, window, cx),
+                    // Typing a group name shows the "use the group's setting" choices.
+                    InputEvent::Change => cx.notify(),
+                    _ => {}
+                },
+            )
             .detach();
         }
         let focus = editor.name.read(cx).focus_handle(cx);
@@ -1031,6 +1122,14 @@ impl RdmApp {
     }
 
     fn save_editor(&mut self, connect: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self
+            .editor
+            .as_ref()
+            .is_some_and(|editor| editor.group_target.is_some())
+        {
+            self.save_group(window, cx);
+            return;
+        }
         let Some(editor) = self.editor.as_mut() else {
             return;
         };
@@ -1066,20 +1165,38 @@ impl RdmApp {
         connection.host = host;
         connection.port = port;
         connection.group = text(&editor.group, cx);
-        let (user, domain) = (text(&editor.user, cx), text(&editor.domain, cx));
-        if domain.is_empty() {
-            // Accepts DOMAIN\user or user@domain typed into the user name field.
-            connection.set_account(&user);
-        } else {
-            connection.username = user;
-            connection.domain = Some(domain);
+        let grouped = !connection.group.is_empty();
+        // Settings taken from the group keep the connection's own values for later.
+        let own = |setting: Setting| !grouped || !editor.inherit.contains(&setting);
+        if own(Setting::Account) {
+            let (user, domain) = (text(&editor.user, cx), text(&editor.domain, cx));
+            if domain.is_empty() {
+                // Accepts DOMAIN\user typed into the user name field.
+                connection.set_account(&user);
+            } else {
+                connection.username = user;
+                connection.domain = Some(domain);
+            }
         }
-        connection.resize_with_window = editor.resize_with_window;
-        connection.share_clipboard = editor.share_clipboard;
-        connection.keyboard = editor.keyboard;
-        connection.auto_reconnect = editor.auto_reconnect;
+        if own(Setting::Display) {
+            connection.resize_with_window = editor.resize_with_window;
+        }
+        if own(Setting::Clipboard) {
+            connection.share_clipboard = editor.share_clipboard;
+        }
+        if own(Setting::Keyboard) {
+            connection.keyboard = editor.keyboard;
+        }
+        if own(Setting::Reconnect) {
+            connection.auto_reconnect = editor.auto_reconnect;
+        }
+        connection.inherit = if grouped {
+            editor.inherit.clone()
+        } else {
+            connection.default_valued()
+        };
         let password = editor.password.read(cx).value().to_string();
-        if !password.is_empty() {
+        if own(Setting::Account) && !password.is_empty() {
             if let Err(error) = secrets::set_password(&connection.id, &password) {
                 self.notice = Some(format!("The password could not be saved: {error:#}"));
             }
@@ -1087,7 +1204,7 @@ impl RdmApp {
         let id = connection.id.clone();
         // Apply the display choice to a session that is already open.
         if let Some(index) = self.tab_for(&id) {
-            let follow = connection.resize_with_window;
+            let follow = self.library.resolved(&connection).resize_with_window;
             self.tabs[index]
                 .view
                 .update(cx, |view, _| view.set_follow_window(follow));
@@ -1099,6 +1216,79 @@ impl RdmApp {
         if connect {
             self.open(&id, window, cx);
         }
+    }
+
+    fn save_group(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(editor) = self.editor.as_mut() else {
+            return;
+        };
+        let Some(original) = editor.group_target.clone() else {
+            return;
+        };
+        let text = |state: &Entity<InputState>, cx: &App| state.read(cx).value().trim().to_owned();
+        let name = text(&editor.name, cx);
+        if let Err(error) = self.library.rename_group(&original, &name) {
+            editor.error = Some(error.to_string());
+            editor.section = Section::General;
+            cx.notify();
+            return;
+        }
+        let mut settings = GroupSettings {
+            resize_with_window: editor.resize_with_window,
+            share_clipboard: editor.share_clipboard,
+            keyboard: editor.keyboard,
+            auto_reconnect: editor.auto_reconnect,
+            ..GroupSettings::default()
+        };
+        let (user, domain) = (text(&editor.user, cx), text(&editor.domain, cx));
+        if domain.is_empty() {
+            settings.set_account(&user);
+        } else {
+            settings.username = user;
+            settings.domain = Some(domain);
+        }
+        let password = editor.password.read(cx).value().to_string();
+        let color = editor.color;
+        let mut problems = Vec::new();
+        if name != original {
+            // The group's password moves with its name.
+            match secrets::password(&group_password_key(&original)) {
+                Ok(Some(saved)) => {
+                    if let Err(error) = secrets::set_password(&group_password_key(&name), &saved)
+                        .and_then(|()| secrets::delete_password(&group_password_key(&original)))
+                    {
+                        problems.push(format!("{error:#}"));
+                    }
+                }
+                Ok(None) => {}
+                Err(error) => problems.push(format!("{error:#}")),
+            }
+        }
+        if !password.is_empty() {
+            if let Err(error) = secrets::set_password(&group_password_key(&name), &password) {
+                problems.push(format!("{error:#}"));
+            }
+        }
+        if !problems.is_empty() {
+            self.notice = Some(format!(
+                "The group's password could not be saved: {}",
+                problems.join("; ")
+            ));
+        }
+        self.library.groups.insert(name.clone(), settings);
+        self.library.set_group_color(&name, color);
+        // Open sessions in the group follow a changed display setting straight away.
+        for tab in &self.tabs {
+            if let Some(connection) = self.library.get(&tab.connection_id) {
+                if connection.group == name {
+                    let follow = self.library.resolved(connection).resize_with_window;
+                    tab.view
+                        .update(cx, |view, _| view.set_follow_window(follow));
+                }
+            }
+        }
+        self.save();
+        self.close_dialogs(window, cx);
     }
 
     /// Copies a connection, with its saved password, and selects the copy.
@@ -1210,7 +1400,18 @@ impl RdmApp {
                             .ok();
                     })
             };
-            let mut menu = menu.label("Colour").item(item("None", None));
+            let settings = {
+                let (app, group) = (app.clone(), group.clone());
+                PopupMenuItem::new("Group settings…").on_click(move |_, window, cx| {
+                    app.update(cx, |this, cx| this.edit_group(&group, window, cx))
+                        .ok();
+                })
+            };
+            let mut menu = menu
+                .item(settings)
+                .separator()
+                .label("Colour")
+                .item(item("None", None));
             for color in TagColor::ALL {
                 menu = menu.item(item(color.label(), Some(color)));
             }
@@ -1854,10 +2055,13 @@ impl RdmApp {
                             .text_size(px(12.))
                             .child(connection.endpoint()),
                     )
-                    .child(cell(2).child(if connection.username.is_empty() {
-                        "—".to_owned()
-                    } else {
-                        connection.account()
+                    .child(cell(2).child({
+                        let resolved = self.library.resolved(connection);
+                        if resolved.username.is_empty() {
+                            "—".to_owned()
+                        } else {
+                            resolved.account()
+                        }
                     }))
                     .child(
                         cell(3)
@@ -1974,6 +2178,16 @@ impl RdmApp {
                 "Select a connection to see its details. Double-click one to connect, or right-click for more.",
             ));
         };
+        // Show the settings in effect, marking those that come from the group.
+        let own = connection.clone();
+        let connection = &self.library.resolved(connection);
+        let from_group = |setting: Setting, value: String| {
+            if own.inherits(setting) {
+                format!("{value} (group)")
+            } else {
+                value
+            }
+        };
         let id = connection.id.clone();
         let edit_id = connection.id.clone();
         let favorite_id = connection.id.clone();
@@ -2065,11 +2279,14 @@ impl RdmApp {
                     .child(grid(
                         pair(
                             "User",
-                            if connection.username.is_empty() {
-                                "Asked on connect".into()
-                            } else {
-                                connection.account()
-                            },
+                            from_group(
+                                Setting::Account,
+                                if connection.username.is_empty() {
+                                    "Asked on connect".into()
+                                } else {
+                                    connection.account()
+                                },
+                            ),
                         ),
                         div()
                             .w(relative(0.5))
@@ -2096,11 +2313,14 @@ impl RdmApp {
                     .child(grid(
                         pair(
                             "Display",
-                            if connection.resize_with_window {
-                                "Match window".into()
-                            } else {
-                                "Fixed size".into()
-                            },
+                            from_group(
+                                Setting::Display,
+                                if connection.resize_with_window {
+                                    "Match window".into()
+                                } else {
+                                    "Fixed size".into()
+                                },
+                            ),
                         ),
                         pair(
                             "Last connected",
@@ -2110,18 +2330,24 @@ impl RdmApp {
                     .child(grid(
                         pair(
                             "Clipboard",
-                            if connection.share_clipboard {
-                                "Text".into()
-                            } else {
-                                "Not shared".into()
-                            },
+                            from_group(
+                                Setting::Clipboard,
+                                if connection.share_clipboard {
+                                    "Text".into()
+                                } else {
+                                    "Not shared".into()
+                                },
+                            ),
                         ),
                         pair(
                             "Keyboard",
-                            match connection.keyboard {
-                                KeyboardMode::Characters => "Characters".into(),
-                                KeyboardMode::Positions => "Key positions".into(),
-                            },
+                            from_group(
+                                Setting::Keyboard,
+                                match connection.keyboard {
+                                    KeyboardMode::Characters => "Characters".into(),
+                                    KeyboardMode::Positions => "Positions".into(),
+                                },
+                            ),
                         ),
                     )),
             )
@@ -2275,99 +2501,252 @@ impl RdmApp {
             .gap(px(14.))
             .px(px(22.))
             .py(px(18.));
+        // Editing a connection in a group: each setting can come from the group instead.
+        let group_name = if editor.group_target.is_some() {
+            String::new()
+        } else {
+            editor.group.read(cx).value().trim().to_owned()
+        };
+        let group = self
+            .library
+            .groups
+            .get(&group_name)
+            .cloned()
+            .unwrap_or_default();
+        let inherited =
+            |setting: Setting| !group_name.is_empty() && editor.inherit.contains(&setting);
+        let note = |text: &'static str| {
+            div()
+                .text_size(px(12.))
+                .text_color(c.mute)
+                .line_height(px(17.))
+                .child(text)
+        };
+        let on_off = |on: bool| if on { "On" } else { "Off" };
+        // The "Use the setting from <group>" checkbox, and what the group's setting is.
+        let toggle = |setting: Setting, group_value: String, cx: &mut Context<Self>| {
+            (!group_name.is_empty()).then(|| {
+                let use_group = editor.inherit.contains(&setting);
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .child(
+                        Checkbox::new(SharedString::from(format!("inherit-{setting:?}")))
+                            .label(format!("Use the setting from {group_name}"))
+                            .checked(use_group)
+                            .on_click(cx.listener(move |this, checked: &bool, _, cx| {
+                                if let Some(editor) = this.editor.as_mut() {
+                                    if *checked {
+                                        editor.inherit.insert(setting);
+                                    } else {
+                                        editor.inherit.remove(&setting);
+                                    }
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .when(use_group, |el| {
+                        el.child(
+                            div()
+                                .pl(px(26.))
+                                .text_size(px(12.))
+                                .text_color(c.text2)
+                                .child(group_value),
+                        )
+                    })
+            })
+        };
         let body = match editor.section {
-            Section::General => body
-                .child(field("Name", &editor.name, &c))
-                .child(
-                    div()
-                        .flex()
-                        .gap(px(12.))
-                        .child(field("Host name or IP address", &editor.host, &c).flex_1())
-                        .child(field("Port", &editor.port, &c).w(px(90.))),
-                )
-                .child(field("Group", &editor.group, &c))
-                .child(heading("SIGN-IN", &c).mt(px(6.)))
-                .child(
-                    div()
-                        .flex()
-                        .gap(px(12.))
-                        .child(field("User name", &editor.user, &c).flex_1())
-                        .child(field("Domain", &editor.domain, &c).flex_1()),
-                )
-                .child(field("Password", &editor.password, &c))
-                .child(div().text_size(px(12.)).text_color(c.mute).line_height(px(17.)).child(
-                    "Saved in the OS keychain: Keychain on macOS, Credential Manager on Windows, Secret Service on Linux.",
-                )),
-            Section::Display => body
-                .child(heading("SIZE", &c))
-                .child(
-                    Checkbox::new("resize-with-window")
-                        .label("Resize the remote desktop when the window changes size")
-                        .checked(editor.resize_with_window)
-                        .on_click(cx.listener(|this, checked: &bool, _, cx| {
+            Section::General if editor.group_target.is_some() => {
+                let mut swatches = div().flex().items_center().gap(px(8.)).child(
+                    button("colour-none", "None", Kind::Plain, &c)
+                        .h(px(24.))
+                        .when(editor.color.is_none(), |el| el.border_color(c.accent))
+                        .on_click(cx.listener(|this, _, _, cx| {
                             if let Some(editor) = this.editor.as_mut() {
-                                editor.resize_with_window = *checked;
+                                editor.color = None;
                             }
                             cx.notify();
                         })),
-                )
-                .child(div().text_size(px(12.)).text_color(c.mute).line_height(px(17.)).child(
-                    "When off, the desktop keeps the size it had when you connected and is scaled to fit the window.",
-                )),
-            Section::Local => body
-                .child(heading("SHARED WITH THE REMOTE COMPUTER", &c))
-                .child(
-                    Checkbox::new("share-clipboard")
-                        .label("Clipboard text")
-                        .checked(editor.share_clipboard)
-                        .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                            if let Some(editor) = this.editor.as_mut() {
-                                editor.share_clipboard = *checked;
-                            }
-                            cx.notify();
-                        })),
-                )
-                .child(div().text_size(px(12.)).text_color(c.mute).line_height(px(17.)).child(
-                    "Text you copy on either computer can be pasted on the other. Takes effect the next time you connect.",
-                ))
-                .child(div().mt(px(10.)).child(heading("KEYBOARD", &c)))
-                .child(div().flex_none().child(
-                    RadioGroup::vertical("keyboard-mode")
-                        .child(Radio::new("keyboard-characters").label("Type characters"))
-                        .child(Radio::new("keyboard-positions").label("Match key positions"))
-                        .selected_index(Some(match editor.keyboard {
-                            KeyboardMode::Characters => 0,
-                            KeyboardMode::Positions => 1,
-                        }))
-                        .on_click(cx.listener(|this, index: &usize, _, cx| {
-                            if let Some(editor) = this.editor.as_mut() {
-                                editor.keyboard = if *index == 0 { KeyboardMode::Characters } else { KeyboardMode::Positions };
-                            }
-                            cx.notify();
-                        })),
-                ))
-                .child(div().text_size(px(12.)).text_color(c.mute).line_height(px(17.)).child(
-                    match editor.keyboard {
-                        KeyboardMode::Characters => "What you type arrives as you typed it, whatever keyboard layout either computer uses. Shortcuts, arrows and function keys still go by key position. Takes effect the next time you connect.",
-                        KeyboardMode::Positions => "Each key is sent by where it sits on the keyboard, and the remote computer's layout decides what it types. Use this for virtual machine consoles and games, with the remote layout set to match this keyboard. Takes effect the next time you connect.",
+                );
+                for color in TagColor::ALL {
+                    let selected = editor.color == Some(color);
+                    swatches = swatches.child(
+                        div()
+                            .id(SharedString::from(format!("colour-{}", color.label())))
+                            .size(px(24.))
+                            .rounded(px(5.))
+                            .border_2()
+                            .border_color(if selected {
+                                c.strong
+                            } else {
+                                transparent_black()
+                            })
+                            .bg(theme::tag(color, cx).swatch)
+                            .cursor_pointer()
+                            .tooltip(move |window, cx| {
+                                Tooltip::new(color.label()).build(window, cx)
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(editor) = this.editor.as_mut() {
+                                    editor.color = Some(color);
+                                }
+                                cx.notify();
+                            })),
+                    );
+                }
+                body.child(field("Group name", &editor.name, &c))
+                    .child(heading("COLOUR", &c).mt(px(6.)))
+                    .child(swatches)
+                    .child(note("Shown on the group's tabs and as a badge in its sessions."))
+                    .child(heading("SIGN-IN", &c).mt(px(6.)))
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(12.))
+                            .child(field("User name", &editor.user, &c).flex_1())
+                            .child(field("Domain", &editor.domain, &c).flex_1()),
+                    )
+                    .child(field("Password", &editor.password, &c))
+                    .child(note("Connections in this group that use the group's sign-in connect with this account and password. Leave the user name empty to be asked."))
+            }
+            Section::General => {
+                let account = if group.username.is_empty() {
+                    "Asked when connecting".to_owned()
+                } else {
+                    group.account()
+                };
+                let toggle = toggle(
+                    Setting::Account,
+                    format!("{account}, with the password saved for the group"),
+                    cx,
+                );
+                body.child(field("Name", &editor.name, &c))
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(12.))
+                            .child(field("Host name or IP address", &editor.host, &c).flex_1())
+                            .child(field("Port", &editor.port, &c).w(px(90.))),
+                    )
+                    .child(field("Group", &editor.group, &c))
+                    .child(heading("SIGN-IN", &c).mt(px(6.)))
+                    .children(toggle)
+                    .when(!inherited(Setting::Account), |el| {
+                        el.child(
+                            div()
+                                .flex()
+                                .gap(px(12.))
+                                .child(field("User name", &editor.user, &c).flex_1())
+                                .child(field("Domain", &editor.domain, &c).flex_1()),
+                        )
+                        .child(field("Password", &editor.password, &c))
+                        .child(note("Saved in the OS keychain: Keychain on macOS, Credential Manager on Windows, Secret Service on Linux."))
+                    })
+            }
+            Section::Display => {
+                let toggle = toggle(
+                    Setting::Display,
+                    if group.resize_with_window {
+                        "Resize with the window".into()
+                    } else {
+                        "Keep the size it had when connecting".into()
                     },
-                )),
-            Section::Connection => body
-                .child(heading("SESSION", &c))
-                .child(
-                    Checkbox::new("auto-reconnect")
-                        .label("Reconnect automatically if the network drops")
-                        .checked(editor.auto_reconnect)
-                        .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                            if let Some(editor) = this.editor.as_mut() {
-                                editor.auto_reconnect = *checked;
-                            }
-                            cx.notify();
-                        })),
-                )
-                .child(div().text_size(px(12.)).text_color(c.mute).line_height(px(17.)).child(
-                    "Tries again for about four minutes, signing in with the same credentials. Takes effect the next time you connect.",
-                )),
+                    cx,
+                );
+                body.child(heading("SIZE", &c)).children(toggle).when(!inherited(Setting::Display), |el| {
+                    el.child(
+                        Checkbox::new("resize-with-window")
+                            .label("Resize the remote desktop when the window changes size")
+                            .checked(editor.resize_with_window)
+                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                if let Some(editor) = this.editor.as_mut() {
+                                    editor.resize_with_window = *checked;
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .child(note("When off, the desktop keeps the size it had when you connected and is scaled to fit the window."))
+                })
+            }
+            Section::Local => {
+                let clipboard = toggle(
+                    Setting::Clipboard,
+                    format!("Clipboard text: {}", on_off(group.share_clipboard)),
+                    cx,
+                );
+                let keyboard = toggle(
+                    Setting::Keyboard,
+                    match group.keyboard {
+                        KeyboardMode::Characters => "Type characters".into(),
+                        KeyboardMode::Positions => "Match key positions".into(),
+                    },
+                    cx,
+                );
+                body.child(heading("SHARED WITH THE REMOTE COMPUTER", &c))
+                    .children(clipboard)
+                    .when(!inherited(Setting::Clipboard), |el| {
+                        el.child(
+                            Checkbox::new("share-clipboard")
+                                .label("Clipboard text")
+                                .checked(editor.share_clipboard)
+                                .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                    if let Some(editor) = this.editor.as_mut() {
+                                        editor.share_clipboard = *checked;
+                                    }
+                                    cx.notify();
+                                })),
+                        )
+                        .child(note("Text you copy on either computer can be pasted on the other. Takes effect the next time you connect."))
+                    })
+                    .child(div().mt(px(10.)).child(heading("KEYBOARD", &c)))
+                    .children(keyboard)
+                    .when(!inherited(Setting::Keyboard), |el| {
+                        el.child(
+                            div().flex_none().child(
+                                RadioGroup::vertical("keyboard-mode")
+                                    .child(Radio::new("keyboard-characters").label("Type characters"))
+                                    .child(Radio::new("keyboard-positions").label("Match key positions"))
+                                    .selected_index(Some(match editor.keyboard {
+                                        KeyboardMode::Characters => 0,
+                                        KeyboardMode::Positions => 1,
+                                    }))
+                                    .on_click(cx.listener(|this, index: &usize, _, cx| {
+                                        if let Some(editor) = this.editor.as_mut() {
+                                            editor.keyboard = if *index == 0 { KeyboardMode::Characters } else { KeyboardMode::Positions };
+                                        }
+                                        cx.notify();
+                                    })),
+                            ),
+                        )
+                        .child(note(match editor.keyboard {
+                            KeyboardMode::Characters => "What you type arrives as you typed it, whatever keyboard layout either computer uses. Shortcuts, arrows and function keys still go by key position. Takes effect the next time you connect.",
+                            KeyboardMode::Positions => "Each key is sent by where it sits on the keyboard, and the remote computer's layout decides what it types. Use this for virtual machine consoles and games, with the remote layout set to match this keyboard. Takes effect the next time you connect.",
+                        }))
+                    })
+            }
+            Section::Connection => {
+                let toggle = toggle(
+                    Setting::Reconnect,
+                    format!("Reconnect automatically: {}", on_off(group.auto_reconnect)),
+                    cx,
+                );
+                body.child(heading("SESSION", &c)).children(toggle).when(!inherited(Setting::Reconnect), |el| {
+                    el.child(
+                        Checkbox::new("auto-reconnect")
+                            .label("Reconnect automatically if the network drops")
+                            .checked(editor.auto_reconnect)
+                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                if let Some(editor) = this.editor.as_mut() {
+                                    editor.auto_reconnect = *checked;
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .child(note("Tries again for about four minutes, signing in with the same credentials. Takes effect the next time you connect."))
+                })
+            }
         };
         modal(
             &c,
@@ -2384,10 +2763,10 @@ impl RdmApp {
                         .text_size(px(15.))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(c.strong)
-                        .child(if existing.is_some() {
-                            "Edit connection"
-                        } else {
-                            "New connection"
+                        .child(match (&editor.group_target, &existing) {
+                            (Some(group), _) => format!("Group settings: {group}"),
+                            (None, Some(_)) => "Edit connection".to_owned(),
+                            (None, None) => "New connection".to_owned(),
                         }),
                 )
                 .child(div().flex_1().min_h_0().flex().child(nav).child(body))
@@ -2425,12 +2804,19 @@ impl RdmApp {
                         .child(button("editor-save", "Save", Kind::Plain, &c).on_click(
                             cx.listener(|this, _, window, cx| this.save_editor(false, window, cx)),
                         ))
-                        .child(
-                            button("editor-save-connect", "Save and connect", Kind::Primary, &c)
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.save_editor(true, window, cx)
-                                })),
-                        ),
+                        .when(editor.group_target.is_none(), |el| {
+                            el.child(
+                                button(
+                                    "editor-save-connect",
+                                    "Save and connect",
+                                    Kind::Primary,
+                                    &c,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, window, cx| this.save_editor(true, window, cx),
+                                )),
+                            )
+                        }),
                 ),
         )
     }
