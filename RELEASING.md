@@ -19,17 +19,24 @@ is pushed, and published as a GitHub Release with:
    Keep a copy of that file somewhere safe: installed copies only accept updates signed
    with it. Its public half is `packaging/update.pub`, built into the app.
 
+## How changes reach main
+
+`main` is protected: changes arrive only through pull requests, whose CI checks (tests
+on macOS and Linux) must pass before they can be merged. Force pushes and deleting
+`main` are blocked. Only repository admins can create, move or delete `v*` tags.
+
 ## Making a release
 
-1. Set `version` in `crates/rdm-app/Cargo.toml`, run `cargo build` to update
-   `Cargo.lock`, and commit.
-2. Tag it; the tag's message becomes the release notes shown in the app:
+1. In a pull request, set `version` in `crates/rdm-app/Cargo.toml` and run
+   `cargo build` to update `Cargo.lock`. Merge it.
+2. Tag the merged commit on `main`; the tag's message becomes the release notes shown
+   in the app:
 
        git tag -a v0.2.0 -m "Resolution choice per connection
        Older servers connect with the OS TLS library"
        git push origin v0.2.0
 
-The workflow refuses a tag that does not match the version.
+The workflow refuses a tag that is not on `main` or does not match the version.
 
 ## How updates work
 
