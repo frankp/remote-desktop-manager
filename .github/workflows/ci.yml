@@ -1,5 +1,7 @@
 # Builds and tests on macOS and Linux for pull requests into main. main is protected:
-# changes reach it only by merging a pull request whose checks passed.
+# changes reach it only by merging a pull request whose "CI result" check passed.
+# Pull requests that only change documentation or version numbers skip the build and
+# tests (.github/needs-tests.sh decides); "CI result" passes for them straight away.
 name: CI
 
 on:
@@ -17,7 +19,29 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      needs-tests: ${{ steps.decide.outputs.needs-tests }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # The merge commit and its first parent, the tip of main.
+          fetch-depth: 2
+      - id: decide
+        name: Decide whether the change needs building and testing
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            needs=$(.github/needs-tests.sh HEAD^1 HEAD)
+          else
+            needs=true # run by hand: test everything
+          fi
+          echo "needs tests: $needs"
+          echo "needs-tests=$needs" >> "$GITHUB_OUTPUT"
+
   test:
+    needs: changes
+    if: needs.changes.outputs.needs-tests == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -36,3 +60,18 @@ jobs:
             libvulkan-dev libdbus-1-dev libzstd-dev libssl-dev
       - run: cargo build --locked --workspace
       - run: cargo test --locked --workspace
+
+  # The one check main requires: passes when the tests passed or were not needed.
+  result:
+    name: CI result
+    needs: [changes, test]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          echo "changes: ${{ needs.changes.result }}, tests: ${{ needs.test.result }}"
+          [ "${{ needs.changes.result }}" = success ] || exit 1
+          case "${{ needs.test.result }}" in
+            success | skipped) ;;
+            *) exit 1 ;;
+          esac
