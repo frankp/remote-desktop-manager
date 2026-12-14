@@ -36,7 +36,28 @@ pub enum Status {
 }
 
 /// Starts a new connection with the same settings at the given desktop size.
-pub type Reconnect = Rc<dyn Fn(u16, u16) -> SessionHandle>;
+/// Starts a new connection at the given width, height and scale (percent).
+pub type Reconnect = Rc<dyn Fn(u16, u16, u32) -> SessionHandle>;
+
+/// The desktop size (pixels) and Windows scale (percent) to ask for, given the space for
+/// the picture in points and the screen's pixels per point.
+pub fn desktop_size(
+    resolution: rdm_core::Resolution,
+    points: (f32, f32),
+    device_scale: f32,
+) -> (u16, u16, u32) {
+    use rdm_core::Resolution;
+    let device_scale = device_scale.clamp(1., 3.);
+    let (pixels_per_point, scale) = match resolution {
+        Resolution::Fixed { width, height } => return (width & !1, height, 100),
+        Resolution::Standard => (1., 100),
+        Resolution::Sharp => (device_scale, (device_scale * 100.).round() as u32),
+    };
+    // RDP wants an even width; keep within what servers accept.
+    let width = (points.0 * pixels_per_point).clamp(640., 8192.) as u16 & !1;
+    let height = (points.1 * pixels_per_point).clamp(480., 8192.) as u16;
+    (width, height, scale)
+}
 
 /// How many times to try before giving up (about four minutes in all).
 pub const RECONNECT_ATTEMPTS: u32 = 20;
@@ -96,14 +117,15 @@ pub struct SessionView {
     /// Whether this tab has been connected at least once. A first attempt that fails is
     /// more likely a wrong address than a dropped network, so it is not retried.
     ever_connected: bool,
-    /// Size of the view in device pixels, as last painted.
-    view_pixels: Rc<Cell<(u32, u32, f32)>>,
+    /// Size of the view in points and the screen's pixels per point, as last painted.
+    view_points: Rc<Cell<(f32, f32, f32)>>,
     /// The view size seen on the previous resize tick, to wait until the window settles.
     settling: (u32, u32),
     /// The last size asked of the server, so a refused resize is not repeated forever.
     requested: (u32, u32),
     /// Whether to ask the server to resize the desktop when the view changes size.
     follow_window: bool,
+    resolution: rdm_core::Resolution,
     certificate: Option<(CertificateInfo, flume::Sender<bool>)>,
     /// Fingerprint the user trusted for this endpoint on an earlier visit.
     trusted_fingerprint: Option<String>,
@@ -124,6 +146,7 @@ impl SessionView {
         session: SessionHandle,
         trusted_fingerprint: Option<String>,
         follow_window: bool,
+        resolution: rdm_core::Resolution,
         share_clipboard: bool,
         keyboard: rdm_core::KeyboardMode,
         reconnect: Option<Reconnect>,
@@ -194,10 +217,11 @@ impl SessionView {
             reconnect,
             generation: 0,
             ever_connected: false,
-            view_pixels: Rc::new(Cell::new((0, 0, 1.))),
+            view_points: Rc::new(Cell::new((0., 0., 1.))),
             settling: (0, 0),
             requested: (0, 0),
             follow_window,
+            resolution,
             certificate: None,
             trusted_fingerprint,
         }
@@ -277,20 +301,21 @@ impl SessionView {
             return;
         };
         // Match the view as it is now if the desktop follows the window; otherwise keep the size.
-        let (view_width, view_height, _) = self.view_pixels.get();
-        let (width, height) = if self.follow_window && view_width > 0 {
-            (
-                view_width.clamp(640, 8192) & !1,
-                view_height.clamp(480, 8192) & !1,
-            )
-        } else {
-            (
-                self.remote_size.width.max(640),
-                self.remote_size.height.max(480),
-            )
+        let (points_wide, points_high, device_scale) = self.view_points.get();
+        let (width, height, scale) = match self.wanted_size() {
+            Some(wanted) => wanted,
+            None => {
+                let (_, _, scale) =
+                    desktop_size(self.resolution, (points_wide, points_high), device_scale);
+                (
+                    self.remote_size.width.max(640) as u16,
+                    self.remote_size.height.max(480) as u16,
+                    scale,
+                )
+            }
         };
         self.session.disconnect();
-        self.session = Arc::new(reconnect(width as u16, height as u16));
+        self.session = Arc::new(reconnect(width, height, scale));
         self.generation += 1;
         self.requested = (0, 0);
         // The new connection's clipboard channel starts empty; offer the local text again.
@@ -493,8 +518,20 @@ impl SessionView {
         }
     }
 
-    pub fn set_follow_window(&mut self, follow: bool) {
+    /// The size to ask for when the desktop follows the view, if it does.
+    fn wanted_size(&self) -> Option<(u16, u16, u32)> {
+        let (width, height, device_scale) = self.view_points.get();
+        let follows =
+            self.follow_window && !matches!(self.resolution, rdm_core::Resolution::Fixed { .. });
+        (follows && width > 0.)
+            .then(|| desktop_size(self.resolution, (width, height), device_scale))
+    }
+
+    /// Applies changed display settings to the open session. A new fixed size waits for
+    /// the next connection.
+    pub fn set_display(&mut self, follow: bool, resolution: rdm_core::Resolution) {
         self.follow_window = follow;
+        self.resolution = resolution;
         // Forget the last request so turning this back on resizes straight away.
         self.requested = (0, 0);
     }
@@ -503,10 +540,11 @@ impl SessionView {
         if !self.follow_window || !matches!(self.status, Status::Connected) {
             return;
         }
-        let (width, height, scale) = self.view_pixels.get();
-        // RDP wants an even width; keep within what servers accept.
-        let wanted = (width.clamp(640, 8192) & !1, height.clamp(480, 8192) & !1);
-        if width == 0 || wanted != self.settling {
+        let Some((width, height, scale_percent)) = self.wanted_size() else {
+            return;
+        };
+        let wanted = (u32::from(width), u32::from(height));
+        if wanted != self.settling {
             self.settling = wanted;
             return;
         }
@@ -514,9 +552,9 @@ impl SessionView {
         if wanted != current && wanted != self.requested {
             self.requested = wanted;
             self.session.send(SessionCommand::Resize {
-                width: wanted.0 as u16,
-                height: wanted.1 as u16,
-                scale_percent: (scale * 100.).round() as u32,
+                width,
+                height,
+                scale_percent,
             });
         }
     }
@@ -763,7 +801,10 @@ impl Render for SessionView {
         let stale = std::mem::take(&mut self.stale);
         let remote = self.remote_size;
         let painted = self.painted.clone();
-        let view_pixels = self.view_pixels.clone();
+        let view_points = self.view_points.clone();
+        // A sharp desktop maps one remote pixel to one screen pixel at most; the others to
+        // one point, so a standard-size desktop fills the window on a HiDPI screen.
+        let sharp = self.resolution == rdm_core::Resolution::Sharp;
 
         let message = match &self.status {
             Status::Connecting => Some("Connecting…".to_owned()),
@@ -851,9 +892,9 @@ impl Render for SessionView {
                             let _ = window.drop_image(old);
                         }
                         let device_scale = window.scale_factor();
-                        view_pixels.set((
-                            (f32::from(bounds.size.width) * device_scale) as u32,
-                            (f32::from(bounds.size.height) * device_scale) as u32,
+                        view_points.set((
+                            f32::from(bounds.size.width),
+                            f32::from(bounds.size.height),
                             device_scale,
                         ));
                         if pictures.is_empty() || remote.width == 0 || remote.height == 0 {
@@ -863,7 +904,7 @@ impl Render for SessionView {
                         let (rw, rh) = (remote.width as f32, remote.height as f32);
                         let scale = (f32::from(bounds.size.width) / rw)
                             .min(f32::from(bounds.size.height) / rh)
-                            .min(1. / window.scale_factor());
+                            .min(if sharp { 1. / device_scale } else { 1. });
                         let fitted = size(px(rw * scale), px(rh * scale));
                         // Edges land on whole device pixels so neighbouring tiles meet without seams.
                         let snap = |logical: f32| (logical * device_scale).round() / device_scale;
@@ -877,18 +918,23 @@ impl Render for SessionView {
                             origin: point(px(left), px(top)),
                             size: fitted,
                         });
-                        for (rect, image) in pictures {
+                        let place = |rect: rdm_session::Rect| {
                             let x0 = snap(left + rect.x as f32 * scale);
                             let y0 = snap(top + rect.y as f32 * scale);
                             let x1 = snap(left + (rect.x + rect.width) as f32 * scale);
                             let y1 = snap(top + (rect.y + rect.height) as f32 * scale);
-                            let target = Bounds {
+                            Bounds {
                                 origin: point(px(x0), px(y0)),
                                 size: size(px(x1 - x0), px(y1 - y0)),
-                            };
+                            }
+                        };
+                        for (shown, held, image) in pictures {
+                            // Draw the image with its border, showing only the tile's own area.
+                            let target = place(shown);
+                            let whole = place(held);
                             let _ = window.paint_image(
                                 target,
-                                target,
+                                whole,
                                 Corners::default(),
                                 image,
                                 0,
@@ -927,5 +973,38 @@ impl Drop for SessionView {
         if self.cursor_hidden {
             cursor::set_hidden(false);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::desktop_size;
+    use rdm_core::Resolution;
+
+    #[test]
+    fn desktop_size_follows_the_resolution_choice() {
+        // A 1110 × 742 point area on a Retina (2×) screen.
+        let area = (1110., 742.);
+        assert_eq!(
+            desktop_size(Resolution::Standard, area, 2.),
+            (1110, 742, 100)
+        );
+        assert_eq!(desktop_size(Resolution::Sharp, area, 2.), (2220, 1484, 200));
+        assert_eq!(
+            desktop_size(
+                Resolution::Fixed {
+                    width: 1600,
+                    height: 900
+                },
+                area,
+                2.
+            ),
+            (1600, 900, 100)
+        );
+        // Odd widths are made even and tiny areas still get a usable desktop.
+        assert_eq!(
+            desktop_size(Resolution::Standard, (1001., 300.), 1.),
+            (1000, 480, 100)
+        );
     }
 }

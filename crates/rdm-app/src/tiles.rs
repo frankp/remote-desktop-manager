@@ -9,6 +9,12 @@ use rdm_session::{FrameBuffer, Rect};
 /// Tile edge in remote pixels.
 pub const TILE: u32 = 256;
 
+/// Pixels of the neighbouring tiles copied around each tile. When the picture is scaled,
+/// the GPU blends each pixel with its neighbours; with this border, a tile's edge blends
+/// with the real pixels next to it rather than with nothing, which would show as lines.
+/// The border is drawn under a clip, so only the tile's own area appears.
+pub const BORDER: u32 = 2;
+
 pub struct TileGrid {
     pub width: u32,
     pub height: u32,
@@ -47,12 +53,33 @@ impl TileGrid {
         }
     }
 
-    /// Indexes of the tiles the given areas touch, each once, in order.
+    /// The area copied into tile `index`'s image: the tile and its border, within the frame.
+    pub fn image_rect(&self, index: usize) -> Rect {
+        let tile = self.tile_rect(index);
+        let x = tile.x.saturating_sub(BORDER);
+        let y = tile.y.saturating_sub(BORDER);
+        let right = (tile.x + tile.width + BORDER).min(self.width);
+        let bottom = (tile.y + tile.height + BORDER).min(self.height);
+        Rect {
+            x,
+            y,
+            width: right - x,
+            height: bottom - y,
+        }
+    }
+
+    /// Indexes of the tiles whose images the given areas touch (borders included), each
+    /// once, in order.
     pub fn touched(&self, damage: &[Rect]) -> Vec<usize> {
         let mut hit = vec![false; self.images.len()];
         for rect in damage {
-            let right = (rect.x + rect.width).min(self.width);
-            let bottom = (rect.y + rect.height).min(self.height);
+            let right = (rect.x + rect.width + BORDER).min(self.width);
+            let bottom = (rect.y + rect.height + BORDER).min(self.height);
+            let rect = Rect {
+                x: rect.x.saturating_sub(BORDER),
+                y: rect.y.saturating_sub(BORDER),
+                ..*rect
+            };
             if rect.x >= right || rect.y >= bottom {
                 continue;
             }
@@ -75,7 +102,7 @@ impl TileGrid {
         index: usize,
         frame: &FrameBuffer,
     ) -> (Option<Arc<RenderImage>>, usize) {
-        let rect = self.tile_rect(index);
+        let rect = self.image_rect(index);
         let stride = frame.width as usize * 4;
         let mut pixels = Vec::with_capacity((rect.width * rect.height * 4) as usize);
         for y in rect.y..rect.y + rect.height {
@@ -93,12 +120,16 @@ impl TileGrid {
         (self.images[index].replace(image), bytes)
     }
 
-    /// Every tile with a picture, and where it goes.
-    pub fn pictures(&self) -> Vec<(Rect, Arc<RenderImage>)> {
+    /// Every tile with a picture: the area it shows, the area its image holds, and the image.
+    pub fn pictures(&self) -> Vec<(Rect, Rect, Arc<RenderImage>)> {
         self.images
             .iter()
             .enumerate()
-            .filter_map(|(index, image)| image.clone().map(|image| (self.tile_rect(index), image)))
+            .filter_map(|(index, image)| {
+                image
+                    .clone()
+                    .map(|image| (self.tile_rect(index), self.image_rect(index), image))
+            })
             .collect()
     }
 
@@ -148,6 +179,25 @@ mod tests {
             }]),
             [0]
         );
+        // Within the border of the next tiles.
+        assert_eq!(
+            grid.touched(&[Rect {
+                x: 10,
+                y: 10,
+                width: 245,
+                height: 5
+            }]),
+            [0, 1]
+        );
+        assert_eq!(
+            grid.image_rect(4),
+            Rect {
+                x: 254,
+                y: 254,
+                width: 260,
+                height: 46
+            }
+        );
         // Straddles the first column boundary and both rows.
         assert_eq!(
             grid.touched(&[Rect {
@@ -158,13 +208,23 @@ mod tests {
             }]),
             [0, 1, 3, 4]
         );
-        // Ends exactly on a boundary: the next tile is not touched.
+        // Ends exactly on a boundary: the next tiles' borders are touched.
         assert_eq!(
             grid.touched(&[Rect {
                 x: 0,
                 y: 0,
                 width: 256,
                 height: 256
+            }]),
+            [0, 1, 3, 4]
+        );
+        // Further than the border from the boundary: only the first tile.
+        assert_eq!(
+            grid.touched(&[Rect {
+                x: 0,
+                y: 0,
+                width: 250,
+                height: 250
             }]),
             [0]
         );

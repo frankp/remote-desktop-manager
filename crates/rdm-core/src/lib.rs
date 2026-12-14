@@ -26,6 +26,9 @@ pub struct Connection {
     /// When false, the desktop keeps the size it had at connect time and is scaled to fit.
     #[serde(default = "yes")]
     pub resize_with_window: bool,
+    /// How many pixels the remote desktop has.
+    #[serde(default)]
+    pub resolution: Resolution,
     /// Share clipboard text with the remote computer.
     #[serde(default = "yes")]
     pub share_clipboard: bool,
@@ -78,6 +81,8 @@ pub struct GroupSettings {
     pub domain: Option<String>,
     #[serde(default = "yes")]
     pub resize_with_window: bool,
+    #[serde(default)]
+    pub resolution: Resolution,
     #[serde(default = "yes")]
     pub share_clipboard: bool,
     #[serde(default)]
@@ -92,6 +97,7 @@ impl Default for GroupSettings {
             username: String::new(),
             domain: None,
             resize_with_window: true,
+            resolution: Resolution::Standard,
             share_clipboard: true,
             keyboard: KeyboardMode::Characters,
             auto_reconnect: true,
@@ -129,6 +135,43 @@ pub fn group_password_key(group: &str) -> String {
     format!("group:{group}")
 }
 
+/// The size of the remote desktop.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase", tag = "kind")]
+pub enum Resolution {
+    /// The window's size in points. On a HiDPI (Retina) screen each remote pixel covers
+    /// several screen pixels, so the picture is a little soft, but text and icons are the
+    /// size Windows intends, the server draws and sends a quarter of the pixels, and older
+    /// Windows versions look right.
+    #[default]
+    Standard,
+    /// Every pixel of a HiDPI screen, with Windows asked to scale text and icons to match.
+    /// Sharpest, but the server draws and sends far more, and Windows Server 2012 R2 and
+    /// earlier scale only some programs.
+    Sharp,
+    /// A set number of pixels, scaled to fit the window, whatever its size.
+    Fixed { width: u16, height: u16 },
+}
+
+impl Resolution {
+    /// Common fixed sizes offered in the editor.
+    pub const PRESETS: [(u16, u16); 5] = [
+        (1280, 720),
+        (1366, 768),
+        (1600, 900),
+        (1920, 1080),
+        (2560, 1440),
+    ];
+
+    pub fn label(self) -> String {
+        match self {
+            Resolution::Standard => "Match the window".into(),
+            Resolution::Sharp => "Match the window, sharp".into(),
+            Resolution::Fixed { width, height } => format!("{width} × {height}"),
+        }
+    }
+}
+
 /// How typing reaches the remote computer.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -158,6 +201,7 @@ impl Connection {
             domain: None,
             group: String::new(),
             resize_with_window: true,
+            resolution: Resolution::Standard,
             share_clipboard: true,
             auto_reconnect: true,
             last_connected: None,
@@ -194,7 +238,9 @@ impl Connection {
             .into_iter()
             .filter(|setting| match setting {
                 Setting::Account => self.username.is_empty(),
-                Setting::Display => self.resize_with_window,
+                Setting::Display => {
+                    self.resize_with_window && self.resolution == Resolution::Standard
+                }
                 Setting::Clipboard => self.share_clipboard,
                 Setting::Keyboard => self.keyboard == KeyboardMode::Characters,
                 Setting::Reconnect => self.auto_reconnect,
@@ -393,7 +439,10 @@ impl Library {
                     resolved.username = group.username.clone();
                     resolved.domain = group.domain.clone();
                 }
-                Setting::Display => resolved.resize_with_window = group.resize_with_window,
+                Setting::Display => {
+                    resolved.resize_with_window = group.resize_with_window;
+                    resolved.resolution = group.resolution;
+                }
                 Setting::Clipboard => resolved.share_clipboard = group.share_clipboard,
                 Setting::Keyboard => resolved.keyboard = group.keyboard,
                 Setting::Reconnect => resolved.auto_reconnect = group.auto_reconnect,
@@ -827,5 +876,28 @@ mod tests {
         assert_eq!(library.get(&id).unwrap().name, "renamed");
         assert!(library.remove(&id).is_some());
         assert!(library.get(&id).is_none());
+    }
+
+    #[test]
+    fn resolution_is_saved_and_defaults_to_standard() {
+        let mut connection = Connection::new("a", "host");
+        assert_eq!(connection.resolution, Resolution::Standard);
+        connection.resolution = Resolution::Fixed {
+            width: 1920,
+            height: 1080,
+        };
+        let json = serde_json::to_string(&connection).unwrap();
+        assert!(
+            json.contains(r#""resolution":{"kind":"fixed","width":1920,"height":1080}"#),
+            "{json}"
+        );
+        let back: Connection = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.resolution, connection.resolution);
+        // Saved before the setting existed.
+        let old = r#"{"id":"1","name":"a","host":"h","port":3389}"#;
+        let old: Connection = serde_json::from_str(old).unwrap();
+        assert_eq!(old.resolution, Resolution::Standard);
+        // A non-default size is the connection's own, not taken from a group it joins later.
+        assert!(!back.default_valued().contains(&Setting::Display));
     }
 }

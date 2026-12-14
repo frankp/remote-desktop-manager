@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 
 use anyhow::{Result, bail};
 
-use crate::Connection;
+use crate::{Connection, Resolution};
 
 /// A connection read from a file, and what in the file it could not use.
 #[derive(Debug)]
@@ -63,6 +63,22 @@ pub fn parse(name: &str, bytes: &[u8]) -> Result<Imported> {
         (Some(dynamic), _) => connection.resize_with_window = dynamic != 0,
         (None, Some(smart)) if smart != 0 => connection.resize_with_window = false,
         _ => {}
+    }
+    // A desktop that does not follow the window keeps the size the file names.
+    let size = |key| {
+        number(key)
+            .and_then(|n| u16::try_from(n).ok())
+            .filter(|n| (200..=8192).contains(n))
+    };
+    if let (false, Some(width), Some(height)) = (
+        connection.resize_with_window,
+        size("desktopwidth"),
+        size("desktopheight"),
+    ) {
+        connection.resolution = Resolution::Fixed {
+            width: width & !1,
+            height,
+        };
     }
     if let Some(reconnect) = number("autoreconnection enabled") {
         connection.auto_reconnect = reconnect != 0;
@@ -183,11 +199,20 @@ mod tests {
 
     #[test]
     fn reads_utf8_and_separate_port_and_domain_fields() {
-        let file = "full address:s:web01\nserver port:i:3391\nusername:s:alice\ndomain:s:CORP\nsmart sizing:i:1\n";
+        let file = "full address:s:web01\nserver port:i:3391\nusername:s:alice\ndomain:s:CORP\nsmart sizing:i:1\n\
+                    desktopwidth:i:1600\ndesktopheight:i:900\n";
         let c = parse("web", file.as_bytes()).unwrap().connection;
         assert_eq!((c.host.as_str(), c.port), ("web01", 3391));
         assert_eq!(c.account(), "CORP\\alice");
         assert!(!c.resize_with_window, "smart sizing scales a fixed desktop");
+        assert_eq!(
+            c.resolution,
+            Resolution::Fixed {
+                width: 1600,
+                height: 900
+            }
+        );
+        assert!(!c.inherit.contains(&Setting::Display));
     }
 
     #[test]

@@ -13,7 +13,7 @@ use gpui_kit::component::{Icon, IconName, TitleBar};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use rdm_core::{
-    Connection, GroupSettings, KeyboardMode, Library, Setting, TagColor, ThemeChoice,
+    Connection, GroupSettings, KeyboardMode, Library, Resolution, Setting, TagColor, ThemeChoice,
     group_password_key, secrets,
 };
 use rdm_session::ConnectParams;
@@ -239,6 +239,7 @@ struct Editor {
     domain: Entity<InputState>,
     password: Entity<InputState>,
     resize_with_window: bool,
+    resolution: Resolution,
     share_clipboard: bool,
     keyboard: KeyboardMode,
     auto_reconnect: bool,
@@ -330,6 +331,15 @@ fn icon(name: IconName, color: Hsla) -> Icon {
 }
 
 /// A filled star for favourites, an outline one for "not a favourite".
+/// How a connection's display settings read in the details and the editor.
+fn display_label(resize_with_window: bool, resolution: Resolution) -> String {
+    if resize_with_window || matches!(resolution, Resolution::Fixed { .. }) {
+        resolution.label()
+    } else {
+        format!("{}, then fixed", resolution.label())
+    }
+}
+
 fn star(filled: bool, color: Hsla) -> Icon {
     icon(IconName::Search, color).path(if filled {
         "icons/star-fill.svg"
@@ -895,15 +905,17 @@ impl RdmApp {
         cx: &mut Context<Self>,
     ) {
         let connection = &self.library.resolved(connection);
-        // Ask for a desktop that fills the session area of the window as it is now, in device
-        // pixels, so the picture is sharp on HiDPI displays.
-        let scale = window.scale_factor().clamp(1., 3.);
+        // Unless the size is fixed, ask for a desktop that fills the session area of the
+        // window as it is now.
         let viewport = window.viewport_size();
         let chrome = HEADER_HEIGHT + TAB_BAR_HEIGHT + TOOLBAR_HEIGHT + STATUS_BAR_HEIGHT;
         let logical_width = (f32::from(viewport.width) - SIDEBAR_WIDTH).clamp(800., 3840.);
         let logical_height = (f32::from(viewport.height) - chrome).clamp(600., 2160.);
-        let width = (logical_width * scale).min(8192.) as u16 & !1;
-        let height = (logical_height * scale).min(8192.) as u16 & !1;
+        let (width, height, scale_percent) = crate::session_view::desktop_size(
+            connection.resolution,
+            (logical_width, logical_height),
+            window.scale_factor(),
+        );
         // Debug builds only: start at the wrong size so the resize path can be exercised unattended.
         let (width, height) =
             if cfg!(debug_assertions) && std::env::var_os("RDM_TEST_RESIZE").is_some() {
@@ -919,16 +931,17 @@ impl RdmApp {
             domain: connection.domain.clone(),
             width,
             height,
-            scale_percent: (scale * 100.).round() as u32,
+            scale_percent,
             clipboard: connection.share_clipboard,
         };
         // Keeps the settings, password included, in memory for as long as the tab is open.
         let reconnect: Option<Reconnect> = connection.auto_reconnect.then(|| {
             let params = params.clone();
-            Rc::new(move |width, height| {
+            Rc::new(move |width, height, scale_percent| {
                 let params = ConnectParams {
                     width,
                     height,
+                    scale_percent,
                     ..params.clone()
                 };
                 rdm_rdp::connect(runtime().handle(), params)
@@ -942,6 +955,7 @@ impl RdmApp {
             .cloned();
         let title: SharedString = connection.name.clone().into();
         let follow_window = connection.resize_with_window;
+        let resolution = connection.resolution;
         let share_clipboard = connection.share_clipboard;
         let keyboard = connection.keyboard;
         let view = cx.new(|cx| {
@@ -950,6 +964,7 @@ impl RdmApp {
                 handle,
                 trusted,
                 follow_window,
+                resolution,
                 share_clipboard,
                 keyboard,
                 reconnect,
@@ -1055,6 +1070,7 @@ impl RdmApp {
                 true,
             ),
             resize_with_window: c.resize_with_window,
+            resolution: c.resolution,
             share_clipboard: c.share_clipboard,
             keyboard: c.keyboard,
             auto_reconnect: c.auto_reconnect,
@@ -1101,6 +1117,7 @@ impl RdmApp {
                 true,
             ),
             resize_with_window: settings.resize_with_window,
+            resolution: settings.resolution,
             share_clipboard: settings.share_clipboard,
             keyboard: settings.keyboard,
             auto_reconnect: settings.auto_reconnect,
@@ -1202,6 +1219,7 @@ impl RdmApp {
         }
         if own(Setting::Display) {
             connection.resize_with_window = editor.resize_with_window;
+            connection.resolution = editor.resolution;
         }
         if own(Setting::Clipboard) {
             connection.share_clipboard = editor.share_clipboard;
@@ -1226,10 +1244,10 @@ impl RdmApp {
         let id = connection.id.clone();
         // Apply the display choice to a session that is already open.
         if let Some(index) = self.tab_for(&id) {
-            let follow = self.library.resolved(&connection).resize_with_window;
-            self.tabs[index]
-                .view
-                .update(cx, |view, _| view.set_follow_window(follow));
+            let resolved = self.library.resolved(&connection);
+            self.tabs[index].view.update(cx, |view, _| {
+                view.set_display(resolved.resize_with_window, resolved.resolution)
+            });
         }
         self.library.upsert(connection);
         self.save();
@@ -1257,6 +1275,7 @@ impl RdmApp {
         }
         let mut settings = GroupSettings {
             resize_with_window: editor.resize_with_window,
+            resolution: editor.resolution,
             share_clipboard: editor.share_clipboard,
             keyboard: editor.keyboard,
             auto_reconnect: editor.auto_reconnect,
@@ -1303,9 +1322,10 @@ impl RdmApp {
         for tab in &self.tabs {
             if let Some(connection) = self.library.get(&tab.connection_id) {
                 if connection.group == name {
-                    let follow = self.library.resolved(connection).resize_with_window;
-                    tab.view
-                        .update(cx, |view, _| view.set_follow_window(follow));
+                    let resolved = self.library.resolved(connection);
+                    tab.view.update(cx, |view, _| {
+                        view.set_display(resolved.resize_with_window, resolved.resolution)
+                    });
                 }
             }
         }
@@ -2457,11 +2477,7 @@ impl RdmApp {
                             "Display",
                             from_group(
                                 Setting::Display,
-                                if connection.resize_with_window {
-                                    "Match window".into()
-                                } else {
-                                    "Fixed size".into()
-                                },
+                                display_label(connection.resize_with_window, connection.resolution),
                             ),
                         ),
                         pair(
@@ -2790,26 +2806,84 @@ impl RdmApp {
             Section::Display => {
                 let toggle = toggle(
                     Setting::Display,
-                    if group.resize_with_window {
-                        "Resize with the window".into()
-                    } else {
-                        "Keep the size it had when connecting".into()
-                    },
+                    display_label(group.resize_with_window, group.resolution),
                     cx,
                 );
-                body.child(heading("SIZE", &c)).children(toggle).when(!inherited(Setting::Display), |el| {
+                let fixed = matches!(editor.resolution, Resolution::Fixed { .. });
+                let mut sizes = div().flex().flex_wrap().items_center().gap(px(8.));
+                let mut presets: Vec<(u16, u16)> = Resolution::PRESETS.to_vec();
+                // A size from an imported file that is not one of the presets.
+                if let Resolution::Fixed { width, height } = editor.resolution {
+                    if !presets.contains(&(width, height)) {
+                        presets.push((width, height));
+                    }
+                }
+                for (width, height) in presets {
+                    let size = Resolution::Fixed { width, height };
+                    sizes = sizes.child(
+                        button(
+                            SharedString::from(format!("size-{width}x{height}")),
+                            format!("{width} × {height}"),
+                            Kind::Plain,
+                            &c,
+                        )
+                        .h(px(26.))
+                        .when(editor.resolution == size, |el| el.border_color(c.accent))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(editor) = this.editor.as_mut() {
+                                editor.resolution = size;
+                            }
+                            cx.notify();
+                        })),
+                    );
+                }
+                body.child(heading("RESOLUTION", &c)).children(toggle).when(!inherited(Setting::Display), |el| {
                     el.child(
-                        Checkbox::new("resize-with-window")
-                            .label("Resize the remote desktop when the window changes size")
-                            .checked(editor.resize_with_window)
-                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                if let Some(editor) = this.editor.as_mut() {
-                                    editor.resize_with_window = *checked;
-                                }
-                                cx.notify();
-                            })),
+                        div().flex_none().child(
+                            RadioGroup::vertical("resolution")
+                                .child(Radio::new("resolution-standard").label("Match the window"))
+                                .child(Radio::new("resolution-sharp").label("Match the window, sharp"))
+                                .child(Radio::new("resolution-fixed").label("Fixed size"))
+                                .selected_index(Some(match editor.resolution {
+                                    Resolution::Standard => 0,
+                                    Resolution::Sharp => 1,
+                                    Resolution::Fixed { .. } => 2,
+                                }))
+                                .on_click(cx.listener(|this, index: &usize, _, cx| {
+                                    if let Some(editor) = this.editor.as_mut() {
+                                        editor.resolution = match index {
+                                            0 => Resolution::Standard,
+                                            1 => Resolution::Sharp,
+                                            // Keep a fixed size already chosen.
+                                            _ if matches!(editor.resolution, Resolution::Fixed { .. }) => editor.resolution,
+                                            _ => Resolution::Fixed { width: 1920, height: 1080 },
+                                        };
+                                    }
+                                    cx.notify();
+                                })),
+                        ),
                     )
-                    .child(note("When off, the desktop keeps the size it had when you connected and is scaled to fit the window."))
+                    .when(fixed, |el| el.child(sizes))
+                    .child(note(match editor.resolution {
+                        Resolution::Standard => "The desktop is the size of the window in points, so text and icons appear at their usual size. On a Retina or other HiDPI screen the picture is slightly soft, but the server draws and sends a quarter of the pixels. Best for older Windows versions.",
+                        Resolution::Sharp => "The desktop has every pixel of a Retina or other HiDPI screen, and Windows is asked to enlarge text and icons to match. Sharpest, but the server draws and sends far more, and Windows Server 2012 R2 and earlier enlarge only some programs.",
+                        Resolution::Fixed { .. } => "The desktop always has this many pixels and is scaled to fit the window.",
+                    }))
+                    .when(!fixed, |el| {
+                        el.child(heading("WHEN THE WINDOW CHANGES SIZE", &c).mt(px(6.)))
+                            .child(
+                                Checkbox::new("resize-with-window")
+                                    .label("Resize the remote desktop to match")
+                                    .checked(editor.resize_with_window)
+                                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                        if let Some(editor) = this.editor.as_mut() {
+                                            editor.resize_with_window = *checked;
+                                        }
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(note("When off, the desktop keeps the size it had when you connected and is scaled to fit the window."))
+                    })
                 })
             }
             Section::Local => {
