@@ -21,8 +21,10 @@ is pushed, and published as a GitHub Release with:
 
 ## How changes reach main
 
-`main` is protected: changes arrive only through pull requests, whose CI checks (tests
-on macOS and Linux) must pass before they can be merged. Force pushes and deleting
+`main` is protected: changes arrive only through pull requests, whose "CI result" check
+must pass before they can be merged. It passes when the build and tests on macOS and
+Linux pass, or straight away for a pull request that only changes documentation
+(`*.md`) or version numbers (see `.github/needs-tests.sh`). Force pushes and deleting
 `main` are blocked. Only repository admins can create, move or delete `v*` tags.
 
 ## Making a release
