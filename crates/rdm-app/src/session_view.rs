@@ -13,6 +13,7 @@ use rdm_session::{
     CertificateInfo, InputEvent, MouseButton as RemoteButton, SessionCommand, SessionEvent, SessionHandle,
 };
 
+use crate::cursor;
 use crate::keymap;
 use crate::tiles::TileGrid;
 
@@ -70,6 +71,10 @@ pub struct SessionView {
     /// The clipboard text last exchanged, so a change is offered once and not echoed back.
     last_clipboard: Option<String>,
     has_focus: bool,
+    /// Whether the mouse is over the session.
+    hovered: bool,
+    /// Whether this view has hidden the system pointer (so it is shown again exactly once).
+    cursor_hidden: bool,
     /// Uploads and bytes sent to the GPU since `stats_since`, logged at debug level.
     stats: (u32, usize),
     stats_since: std::time::Instant,
@@ -160,6 +165,8 @@ impl SessionView {
             share_clipboard,
             last_clipboard: None,
             has_focus: true,
+            hovered: false,
+            cursor_hidden: false,
             stats: (0, 0),
             stats_since: std::time::Instant::now(),
             reconnect,
@@ -315,6 +322,19 @@ impl SessionView {
             }
         }
         cx.notify();
+    }
+
+    /// Hides the system pointer while it is over a working session, where the remote pointer
+    /// shows instead; shows it again over prompts and messages, and everywhere else.
+    fn update_cursor(&mut self) {
+        let hide = self.hovered
+            && matches!(self.status, Status::Connected)
+            && self.certificate.is_none()
+            && self.tiles.is_complete();
+        if hide != self.cursor_hidden {
+            cursor::set_hidden(hide);
+            self.cursor_hidden = hide;
+        }
     }
 
     /// Re-uploads the tiles that changed since the last call.
@@ -568,6 +588,7 @@ impl Focusable for SessionView {
 
 impl Render for SessionView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.update_cursor();
         let pictures = self.tiles.pictures();
         let has_picture = self.tiles.is_complete();
         let stale = std::mem::take(&mut self.stale);
@@ -602,6 +623,11 @@ impl Render for SessionView {
             }))
             .on_modifiers_changed(cx.listener(|this, event: &ModifiersChangedEvent, _, _| {
                 this.modifiers_changed(event.modifiers);
+            }))
+            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                this.hovered = *hovered;
+                this.update_cursor();
+                cx.notify();
             }))
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, _| this.mouse_move(event.position)))
             .on_any_mouse_down(cx.listener(|this, event: &MouseDownEvent, window, cx| {
@@ -687,5 +713,14 @@ impl Render for SessionView {
             .when_some(self.certificate.as_ref().map(|(info, _)| info.clone()), |el, info| {
                 el.child(self.render_certificate(&info, cx))
             })
+    }
+}
+
+impl Drop for SessionView {
+    /// A tab closed with the mouse over it must not leave the pointer hidden.
+    fn drop(&mut self) {
+        if self.cursor_hidden {
+            cursor::set_hidden(false);
+        }
     }
 }

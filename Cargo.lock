@@ -6820,6 +6820,7 @@ dependencies = [
  "flume 0.11.1",
  "gpui-kit",
  "image",
+ "objc2-app-kit 0.3.2",
  "rdm-core",
  "rdm-rdp",
  "rdm-session",

@@ -1,4 +1,5 @@
 mod app;
+mod cursor;
 mod keymap;
 mod session_view;
 mod theme;

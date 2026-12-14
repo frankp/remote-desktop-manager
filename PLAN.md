@@ -53,6 +53,7 @@ crates/
 - Linux: builds and passes tests on stable Rust 1.100 (aarch64, in Docker via `test/linux/check.sh`), and ran under Xvfb with software Vulkan, connecting to the test server. Build packages: pkg-config, libxkbcommon(-x11), wayland, x11-xcb, xcb, fontconfig, freetype, vulkan, dbus, zstd. Not tried: x86_64, Wayland, a real desktop, the Secret Service keychain.
 - Windows: not built yet. Compiling from macOS fails because C dependencies (zlib and others) need the Windows SDK headers.
 - Drawing: the picture is a grid of 256-px GPU tiles and only changed tiles are re-uploaded. With a terminal scrolling nonstop over about half of a 2220×1484 desktop (xrdp, `--profile profiling`): CPU 49% → 39% of a core, GPU uploads ~900 → ~370 MB/s. Small changes (typing, a clock) now cost one or two tiles instead of the whole desktop. `RDM_LOG=rdm::perf=debug` logs tiles and MB per second.
+- Pointer: IronRDP draws the remote pointer into the picture and moves it locally on every mouse move (no network wait). On macOS the system arrow is now hidden over a connected session so only the remote pointer shows; it reappears over prompts, the full-screen bar and outside the session. GPUI has no hidden cursor style, so this calls NSCursor directly. Not done on Windows or Linux yet (both pointers show there).
 
 Test server: `./test/xrdp/run.sh` (localhost:3390, user `rdm`, password `rdm`).
 Run the app: `cargo run -p rdm-app`.
