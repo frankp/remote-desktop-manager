@@ -1,4 +1,6 @@
-# Builds and tests on macOS and Linux for pull requests into main. main is protected:
+# Builds and tests on Linux for pull requests into main. macOS is built and tested locally
+# before a pull request is opened (GitHub's macOS runners are often unavailable); the
+# release workflow still builds on macOS. main is protected:
 # changes reach it only by merging a pull request whose "CI result" check passed.
 # Pull requests that only change documentation or version numbers skip the build and
 # tests (.github/needs-tests.sh decides); "CI result" passes for them straight away.
@@ -45,7 +47,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [macos-latest, ubuntu-22.04]
+        runner: [ubuntu-22.04]
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v7
