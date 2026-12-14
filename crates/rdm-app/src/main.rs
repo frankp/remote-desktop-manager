@@ -2,6 +2,7 @@ mod app;
 mod keymap;
 mod session_view;
 mod theme;
+mod tiles;
 
 use gpui_kit::*;
 

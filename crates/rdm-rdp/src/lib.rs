@@ -425,7 +425,12 @@ fn copy_rect(image: &DecodedImage, rect: &InclusiveRectangle, frame: &rdm_sessio
         let len = (right - left) * 4;
         shared.data[to..to + len].copy_from_slice(&src[from..from + len]);
     }
-    shared.generation += 1;
+    shared.mark_damaged(rdm_session::Rect {
+        x: left as u32,
+        y: top as u32,
+        width: (right - left) as u32,
+        height: (bottom - top) as u32,
+    });
 }
 
 #[cfg(test)]

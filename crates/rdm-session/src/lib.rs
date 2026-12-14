@@ -29,11 +29,61 @@ pub struct FrameBuffer {
     pub data: Vec<u8>,
     /// Bumped on every change so readers can skip unchanged frames.
     pub generation: u64,
+    /// Areas changed since the reader last took them.
+    damage: Vec<Rect>,
 }
 
+/// An area of the frame, in remote pixels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rect {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl Rect {
+    fn union(self, other: Rect) -> Rect {
+        let x = self.x.min(other.x);
+        let y = self.y.min(other.y);
+        let right = (self.x + self.width).max(other.x + other.width);
+        let bottom = (self.y + self.height).max(other.y + other.height);
+        Rect { x, y, width: right - x, height: bottom - y }
+    }
+}
+
+/// Past this many separate areas, they are merged into one covering box.
+const MAX_DAMAGE_RECTS: usize = 128;
+
 impl FrameBuffer {
+    /// A black frame, all of it marked as changed.
     pub fn new(width: u32, height: u32) -> Self {
-        Self { width, height, data: vec![0; (width * height * 4) as usize], generation: 0 }
+        Self {
+            width,
+            height,
+            data: vec![0; (width * height * 4) as usize],
+            generation: 0,
+            damage: vec![Rect { x: 0, y: 0, width, height }],
+        }
+    }
+
+    /// Records that an area changed.
+    pub fn mark_damaged(&mut self, rect: Rect) {
+        if rect.width == 0 || rect.height == 0 {
+            return;
+        }
+        if self.damage.len() >= MAX_DAMAGE_RECTS {
+            let all = self.damage.drain(..).fold(rect, Rect::union);
+            self.damage.push(all);
+        } else {
+            self.damage.push(rect);
+        }
+        self.generation += 1;
+    }
+
+    /// The areas changed since the last call.
+    pub fn take_damage(&mut self) -> Vec<Rect> {
+        std::mem::take(&mut self.damage)
     }
 }
 
@@ -132,4 +182,30 @@ pub fn session_pair(width: u32, height: u32) -> (SessionHandle, SessionBackend) 
         SessionHandle { events: event_rx, frame_dirty: dirty_rx, frame: frame.clone(), commands: command_tx },
         SessionBackend { events: event_tx, frame_dirty: dirty_tx, frame, commands: command_rx },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_new_frame_is_all_damaged_and_taking_damage_clears_it() {
+        let mut frame = FrameBuffer::new(10, 8);
+        assert_eq!(frame.take_damage(), [Rect { x: 0, y: 0, width: 10, height: 8 }]);
+        assert!(frame.take_damage().is_empty());
+        frame.mark_damaged(Rect { x: 1, y: 2, width: 3, height: 4 });
+        frame.mark_damaged(Rect { x: 5, y: 5, width: 0, height: 4 });
+        assert_eq!(frame.take_damage(), [Rect { x: 1, y: 2, width: 3, height: 4 }]);
+    }
+
+    #[test]
+    fn too_many_areas_merge_into_one_box() {
+        let mut frame = FrameBuffer::new(1000, 1000);
+        frame.take_damage();
+        for i in 0..MAX_DAMAGE_RECTS as u32 + 1 {
+            frame.mark_damaged(Rect { x: i, y: 2 * i, width: 1, height: 1 });
+        }
+        let last = MAX_DAMAGE_RECTS as u32;
+        assert_eq!(frame.take_damage(), [Rect { x: 0, y: 0, width: last + 1, height: 2 * last + 1 }]);
+    }
 }

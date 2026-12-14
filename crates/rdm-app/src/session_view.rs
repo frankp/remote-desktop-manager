@@ -14,6 +14,7 @@ use rdm_session::{
 };
 
 use crate::keymap;
+use crate::tiles::TileGrid;
 
 /// Emitted when the user chooses to trust the server's certificate.
 pub struct CertificateTrusted {
@@ -52,7 +53,8 @@ pub struct SessionView {
     pub status: Status,
     session: Arc<SessionHandle>,
     focus: FocusHandle,
-    image: Option<Arc<RenderImage>>,
+    /// The remote picture, as GPU images per tile.
+    tiles: TileGrid,
     /// Replaced images wait here until the next paint can free their texture.
     stale: Vec<Arc<RenderImage>>,
     remote_size: Size<u32>,
@@ -68,6 +70,9 @@ pub struct SessionView {
     /// The clipboard text last exchanged, so a change is offered once and not echoed back.
     last_clipboard: Option<String>,
     has_focus: bool,
+    /// Uploads and bytes sent to the GPU since `stats_since`, logged at debug level.
+    stats: (u32, usize),
+    stats_since: std::time::Instant,
     /// Present when the connection should be restored automatically after a network drop.
     reconnect: Option<Reconnect>,
     /// Counts connections in this tab; events from an earlier one are ignored.
@@ -146,7 +151,7 @@ impl SessionView {
             status: Status::Connecting,
             session,
             focus,
-            image: None,
+            tiles: TileGrid::new(0, 0),
             stale: Vec::new(),
             remote_size: size(0, 0),
             painted: Rc::new(Cell::new(Bounds::default())),
@@ -155,6 +160,8 @@ impl SessionView {
             share_clipboard,
             last_clipboard: None,
             has_focus: true,
+            stats: (0, 0),
+            stats_since: std::time::Instant::now(),
             reconnect,
             generation: 0,
             ever_connected: false,
@@ -310,19 +317,48 @@ impl SessionView {
         cx.notify();
     }
 
+    /// Re-uploads the tiles that changed since the last call.
     fn refresh_image(&mut self, cx: &mut Context<Self>) {
-        let frame = self.session.frame.lock().unwrap();
-        let Some(buffer) = image::RgbaImage::from_raw(frame.width, frame.height, frame.data.clone()) else {
-            return;
-        };
+        let shared = self.session.frame.clone();
+        let mut frame = shared.lock().unwrap();
+        let damage = frame.take_damage();
+        let resized = (self.tiles.width, self.tiles.height) != (frame.width, frame.height);
+        if resized {
+            let old = std::mem::replace(&mut self.tiles, TileGrid::new(frame.width, frame.height));
+            self.stale.extend(old.into_images());
+        }
+        // A new grid has no pictures yet, so every tile is needed whatever the damage says.
+        let everything = [rdm_session::Rect { x: 0, y: 0, width: frame.width, height: frame.height }];
+        let touched = self.tiles.touched(if resized { &everything } else { &damage });
+        let mut bytes = 0;
+        for index in &touched {
+            let (old, copied) = self.tiles.refresh(*index, &frame);
+            self.stale.extend(old);
+            bytes += copied;
+        }
         self.remote_size = size(frame.width, frame.height);
         drop(frame);
-        // GPUI's RenderImage holds BGRA bytes, which is what the backend decodes to.
-        let image = Arc::new(RenderImage::new(smallvec::smallvec![image::Frame::new(buffer)]));
-        if let Some(old) = self.image.replace(image) {
-            self.stale.push(old);
+        if !touched.is_empty() {
+            self.count_upload(touched.len(), bytes);
+            cx.notify();
         }
-        cx.notify();
+    }
+
+    fn count_upload(&mut self, tiles: usize, bytes: usize) {
+        self.stats.0 += tiles as u32;
+        self.stats.1 += bytes;
+        let elapsed = self.stats_since.elapsed();
+        if elapsed >= Duration::from_secs(1) {
+            let seconds = elapsed.as_secs_f64();
+            tracing::debug!(
+                target: "rdm::perf",
+                tiles_per_second = format!("{:.0}", f64::from(self.stats.0) / seconds),
+                megabytes_per_second = format!("{:.1}", self.stats.1 as f64 / seconds / 1e6),
+                "frame uploads"
+            );
+            self.stats = (0, 0);
+            self.stats_since = std::time::Instant::now();
+        }
     }
 
     fn answer_certificate(&mut self, trust: bool, cx: &mut Context<Self>) {
@@ -532,7 +568,8 @@ impl Focusable for SessionView {
 
 impl Render for SessionView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let image = self.image.clone();
+        let pictures = self.tiles.pictures();
+        let has_picture = self.tiles.is_complete();
         let stale = std::mem::take(&mut self.stale);
         let remote = self.remote_size;
         let painted = self.painted.clone();
@@ -540,13 +577,13 @@ impl Render for SessionView {
 
         let message = match &self.status {
             Status::Connecting => Some("Connecting…".to_owned()),
-            Status::Connected if image.is_none() => Some("Waiting for the first frame…".to_owned()),
+            Status::Connected if !has_picture => Some("Waiting for the first frame…".to_owned()),
             Status::Connected => None,
             Status::Reconnecting { .. } => Some("Connection lost. Reconnecting…".to_owned()),
             Status::Ended(reason) => Some(reason.clone()),
         };
         // The last picture stays visible behind the message while reconnecting.
-        let dim = matches!(self.status, Status::Reconnecting { .. }) && image.is_some();
+        let dim = matches!(self.status, Status::Reconnecting { .. }) && has_picture;
 
         div()
             .id("session")
@@ -608,8 +645,7 @@ impl Render for SessionView {
                             (f32::from(bounds.size.height) * device_scale) as u32,
                             device_scale,
                         ));
-                        let Some(image) = image else { return };
-                        if remote.width == 0 || remote.height == 0 {
+                        if pictures.is_empty() || remote.width == 0 || remote.height == 0 {
                             return;
                         }
                         // Fit inside the view, never enlarging past one remote pixel per device pixel.
@@ -618,13 +654,19 @@ impl Render for SessionView {
                             .min(f32::from(bounds.size.height) / rh)
                             .min(1. / window.scale_factor());
                         let fitted = size(px(rw * scale), px(rh * scale));
-                        let origin = point(
-                            bounds.origin.x + (bounds.size.width - fitted.width) / 2.,
-                            bounds.origin.y + (bounds.size.height - fitted.height) / 2.,
-                        );
-                        let target = Bounds { origin, size: fitted };
-                        painted.set(target);
-                        let _ = window.paint_image(target, target, Corners::default(), image, 0, false);
+                        // Edges land on whole device pixels so neighbouring tiles meet without seams.
+                        let snap = |logical: f32| (logical * device_scale).round() / device_scale;
+                        let left = snap(f32::from(bounds.origin.x + (bounds.size.width - fitted.width) / 2.));
+                        let top = snap(f32::from(bounds.origin.y + (bounds.size.height - fitted.height) / 2.));
+                        painted.set(Bounds { origin: point(px(left), px(top)), size: fitted });
+                        for (rect, image) in pictures {
+                            let x0 = snap(left + rect.x as f32 * scale);
+                            let y0 = snap(top + rect.y as f32 * scale);
+                            let x1 = snap(left + (rect.x + rect.width) as f32 * scale);
+                            let y1 = snap(top + (rect.y + rect.height) as f32 * scale);
+                            let target = Bounds { origin: point(px(x0), px(y0)), size: size(px(x1 - x0), px(y1 - y0)) };
+                            let _ = window.paint_image(target, target, Corners::default(), image, 0, false);
+                        }
                     },
                 )
                 .size_full(),
