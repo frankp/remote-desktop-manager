@@ -218,14 +218,196 @@ where
     }
 }
 
-async fn run(params: ConnectParams, backend: SessionBackend) -> Result<String> {
-    let SessionBackend {
-        events,
-        frame_dirty,
-        frame,
-        commands,
-    } = backend;
+/// Which TLS library one connection attempt uses, and how it checks the certificate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TlsMode {
+    /// rustls: modern ciphers only. Certificates the OS does not trust go to the prompt.
+    Modern,
+    /// The OS TLS library, which still offers the older ciphers some servers need (Windows
+    /// Server 2012 R2 and earlier), with the OS's usual certificate checks.
+    OlderChecked,
+    /// The OS TLS library accepting any certificate, so that a remembered fingerprint or the
+    /// prompt decides, as with rustls.
+    OlderPrompt,
+}
 
+/// The server hung up or refused during a modern TLS handshake: it may only offer older ciphers.
+#[derive(Debug)]
+struct ModernTlsRefused;
+
+impl std::fmt::Display for ModernTlsRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the server refused modern encryption")
+    }
+}
+
+/// The OS TLS handshake failed.
+#[derive(Debug)]
+struct TlsStepFailed;
+
+impl std::fmt::Display for TlsStepFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the TLS handshake failed")
+    }
+}
+
+/// Whether a rustls handshake failed in the way a server with only older ciphers fails: it
+/// resets the connection, or answers with a handshake or version alert.
+fn refused_modern_tls(error: &std::io::Error) -> bool {
+    use std::io::ErrorKind::*;
+    if matches!(
+        error.kind(),
+        ConnectionReset | ConnectionAborted | UnexpectedEof
+    ) {
+        return true;
+    }
+    use rustls::AlertDescription::*;
+    match error
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<rustls::Error>())
+    {
+        Some(rustls::Error::AlertReceived(
+            HandshakeFailure | InsufficientSecurity | ProtocolVersion,
+        )) => true,
+        Some(rustls::Error::PeerIncompatible(_)) => true,
+        _ => false,
+    }
+}
+
+/// TCP wrapped in either TLS library. A concrete type rather than a boxed trait object,
+/// which the compiler cannot prove `Send` across the session loop's awaits.
+enum TlsConnection {
+    Modern(ironrdp_tls::TlsStream<TcpStream>),
+    Older(tokio_native_tls::TlsStream<TcpStream>),
+}
+
+impl tokio::io::AsyncRead for TlsConnection {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            TlsConnection::Modern(stream) => std::pin::Pin::new(stream).poll_read(cx, buf),
+            TlsConnection::Older(stream) => std::pin::Pin::new(stream).poll_read(cx, buf),
+        }
+    }
+}
+
+impl tokio::io::AsyncWrite for TlsConnection {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        match self.get_mut() {
+            TlsConnection::Modern(stream) => std::pin::Pin::new(stream).poll_write(cx, buf),
+            TlsConnection::Older(stream) => std::pin::Pin::new(stream).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            TlsConnection::Modern(stream) => std::pin::Pin::new(stream).poll_flush(cx),
+            TlsConnection::Older(stream) => std::pin::Pin::new(stream).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            TlsConnection::Modern(stream) => std::pin::Pin::new(stream).poll_shutdown(cx),
+            TlsConnection::Older(stream) => std::pin::Pin::new(stream).poll_shutdown(cx),
+        }
+    }
+}
+
+/// A connection that has finished negotiation and encryption, ready to sign in.
+struct Established {
+    framed: TokioFramed<TlsConnection>,
+    connector: ClientConnector,
+    upgraded: ironrdp_tokio::Upgraded,
+    server_public_key: Vec<u8>,
+    clipboard: Option<clipboard::Clipboard>,
+    /// Whether the OS TLS library was needed for the server's older ciphers.
+    older_tls: bool,
+}
+
+/// TLS through the OS library (Security framework, SChannel or OpenSSL). With
+/// `any_certificate`, every certificate is accepted here and the caller decides.
+async fn native_tls_upgrade(
+    stream: TcpStream,
+    host: &str,
+    any_certificate: bool,
+) -> std::io::Result<(
+    tokio_native_tls::TlsStream<TcpStream>,
+    x509_cert::Certificate,
+)> {
+    use tokio::io::AsyncWriteExt as _;
+    use x509_cert::der::Decode as _;
+    let mut builder = tokio_native_tls::native_tls::TlsConnector::builder();
+    if any_certificate {
+        builder.danger_accept_invalid_certs(true);
+        builder.danger_accept_invalid_hostnames(true);
+        builder.use_sni(false);
+    }
+    let connector = builder
+        .build()
+        .map(tokio_native_tls::TlsConnector::from)
+        .map_err(std::io::Error::other)?;
+    let mut tls = connector
+        .connect(host, stream)
+        .await
+        .map_err(std::io::Error::other)?;
+    tls.flush().await?;
+    let der = tls
+        .get_ref()
+        .peer_certificate()
+        .map_err(std::io::Error::other)?
+        .ok_or_else(|| std::io::Error::other("the server sent no certificate"))?
+        .to_der()
+        .map_err(std::io::Error::other)?;
+    let certificate = x509_cert::Certificate::from_der(&der).map_err(std::io::Error::other)?;
+    Ok((tls, certificate))
+}
+
+/// Connects with modern TLS, falling back to the OS TLS library for servers that only offer
+/// older ciphers.
+async fn establish_with_fallback(
+    params: ConnectParams,
+    events: flume::Sender<SessionEvent>,
+) -> Result<Established> {
+    let modern = establish(params.clone(), events.clone(), TlsMode::Modern).await;
+    let refused =
+        matches!(&modern, Err(error) if error.downcast_ref::<ModernTlsRefused>().is_some());
+    if !refused {
+        return modern;
+    }
+    drop(modern);
+    tracing::info!("the server refused modern TLS; trying the OS TLS library");
+    let checked = establish(params.clone(), events.clone(), TlsMode::OlderChecked).await;
+    // The OS rejected the certificate (or its name): ask, as for any other server.
+    let tls_failed =
+        matches!(&checked, Err(error) if error.downcast_ref::<TlsStepFailed>().is_some());
+    if !tls_failed {
+        return checked;
+    }
+    drop(checked);
+    establish(params, events, TlsMode::OlderPrompt).await
+}
+
+/// Connects, negotiates and sets up encryption in the given TLS mode.
+async fn establish(
+    params: ConnectParams,
+    events: flume::Sender<SessionEvent>,
+    mode: TlsMode,
+) -> Result<Established> {
+    let params = &params;
     let tcp = within(
         STEP_TIMEOUT,
         TcpStream::connect((params.host.as_str(), params.port)),
@@ -250,7 +432,7 @@ async fn run(params: ConnectParams, backend: SessionBackend) -> Result<String> {
         DrdynvcClient::new().with_dynamic_channel(DisplayControlClient::new(|_| Ok(Vec::new())));
     let mut connector = ClientConnector::new(build_config(&params), client_addr)
         .with_static_channel(dynamic_channels);
-    let mut clipboard = if params.clipboard {
+    let clipboard = if params.clipboard {
         let (channel, clipboard) = clipboard::channel();
         connector.attach_static_channel(channel);
         Some(clipboard)
@@ -286,19 +468,81 @@ async fn run(params: ConnectParams, backend: SessionBackend) -> Result<String> {
             }
             reply_rx.recv().unwrap_or(false)
         });
-    let (tls, certificate) = ironrdp_tls::upgrade_with_certificate_validation_callback(
-        framed.into_inner_no_leftover(),
-        &params.host,
-        on_untrusted,
-    )
-    .await
-    .context("TLS handshake failed or the certificate was not trusted")?;
+    let stream = framed.into_inner_no_leftover();
+    let (tls, certificate): (TlsConnection, x509_cert::Certificate) = match mode {
+        TlsMode::Modern => {
+            let (tls, certificate) = ironrdp_tls::upgrade_with_certificate_validation_callback(
+                stream,
+                &params.host,
+                on_untrusted,
+            )
+            .await
+            .map_err(|error| {
+                if refused_modern_tls(&error) {
+                    anyhow::Error::new(error).context(ModernTlsRefused)
+                } else {
+                    anyhow::Error::new(error)
+                        .context("could not set up encryption, or the certificate was not trusted")
+                }
+            })?;
+            (TlsConnection::Modern(tls), certificate)
+        }
+        TlsMode::OlderChecked | TlsMode::OlderPrompt => {
+            let any_certificate = mode == TlsMode::OlderPrompt;
+            let (tls, certificate) = native_tls_upgrade(stream, &params.host, any_certificate)
+                .await
+                .map_err(|error| {
+                    anyhow::Error::new(error).context(TlsStepFailed).context(
+                        "the server closed the connection while setting up encryption, even with \
+                         older encryption allowed",
+                    )
+                })?;
+            if any_certificate {
+                use x509_cert::der::Encode as _;
+                let der = certificate
+                    .to_der()
+                    .context("unreadable server certificate")?;
+                let host = params.host.clone();
+                let accepted = tokio::task::spawn_blocking(move || on_untrusted(&der, &host, ""))
+                    .await
+                    .unwrap_or(false);
+                if !accepted {
+                    bail!("the certificate was not trusted");
+                }
+            }
+            (TlsConnection::Older(tls), certificate)
+        }
+    };
     let upgraded = ironrdp_tokio::mark_as_upgraded(should_upgrade, &mut connector);
     let server_public_key = ironrdp_tls::extract_tls_server_public_key(&certificate)
         .context("server certificate has no public key")?
         .to_vec();
+    Ok(Established {
+        framed: TokioFramed::new(tls),
+        connector,
+        upgraded,
+        server_public_key,
+        clipboard,
+        older_tls: mode != TlsMode::Modern,
+    })
+}
 
-    let mut framed = TokioFramed::new(tls);
+async fn run(params: ConnectParams, backend: SessionBackend) -> Result<String> {
+    let SessionBackend {
+        events,
+        frame_dirty,
+        frame,
+        commands,
+    } = backend;
+
+    let Established {
+        mut framed,
+        connector,
+        upgraded,
+        server_public_key,
+        mut clipboard,
+        older_tls,
+    } = establish_with_fallback(params.clone(), events.clone()).await?;
     let mut network_client = ReqwestNetworkClient::new();
     let outcome = within(
         STEP_TIMEOUT * 2,
@@ -332,6 +576,7 @@ async fn run(params: ConnectParams, backend: SessionBackend) -> Result<String> {
     let _ = events.send(SessionEvent::Connected {
         width: u32::from(width),
         height: u32::from(height),
+        older_tls,
     });
 
     let mut image = DecodedImage::new(PixelFormat::BgrA32, width, height);
@@ -448,6 +693,7 @@ async fn run(params: ConnectParams, backend: SessionBackend) -> Result<String> {
                     let _ = events.send(SessionEvent::Connected {
                         width: u32::from(width),
                         height: u32::from(height),
+                        older_tls,
                     });
                     dirty = true;
                     // Outputs after this one belonged to the old activation.

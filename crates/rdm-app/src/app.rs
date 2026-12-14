@@ -2001,6 +2001,29 @@ impl RdmApp {
         match &view.status {
             Status::Connected => bar
                 .child(chip(format!("{} × {}", size.width, size.height)))
+                .when(view.older_tls, |el| {
+                    el.child(
+                        div()
+                            .id("older-encryption")
+                            .flex_none()
+                            .px(px(7.))
+                            .py(px(2.))
+                            .rounded(px(4.))
+                            .border_1()
+                            .border_color(c.warndot)
+                            .text_size(px(11.))
+                            .text_color(c.warn)
+                            .child("Older encryption")
+                            .tooltip(|window, cx| {
+                                Tooltip::new(
+                                    "This server only offers TLS ciphers that modern clients avoid, typical of \
+                                     Windows Server 2012 R2 and earlier. The session is encrypted, but updating \
+                                     the server's TLS settings or the server itself is recommended.",
+                                )
+                                .build(window, cx)
+                            }),
+                    )
+                })
                 .child(div().flex_1())
                 .child(button("ctrl-alt-del", "Ctrl+Alt+Del", Kind::Plain, &c).h(px(26.)).on_click(cx.listener(
                     move |this, _, window, cx| {

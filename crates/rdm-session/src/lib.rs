@@ -119,6 +119,8 @@ pub enum SessionEvent {
     Connected {
         width: u32,
         height: u32,
+        /// The server only offered older TLS ciphers, so the OS TLS library was used.
+        older_tls: bool,
     },
     Disconnected {
         reason: String,

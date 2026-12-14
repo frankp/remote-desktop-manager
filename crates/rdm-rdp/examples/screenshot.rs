@@ -47,7 +47,7 @@ fn main() -> anyhow::Result<()> {
                     );
                     let _ = reply.send(true);
                 }
-                SessionEvent::Connected { width, height } => {
+                SessionEvent::Connected { width, height, .. } => {
                     println!("connected: {width}x{height}");
                     settle_until = Some(std::time::Instant::now() + Duration::from_secs(4));
                 }

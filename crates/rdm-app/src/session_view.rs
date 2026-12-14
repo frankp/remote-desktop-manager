@@ -70,6 +70,8 @@ pub struct SessionView {
     /// sent in its place, if any.
     platform_sent: Option<u16>,
     keyboard: rdm_core::KeyboardMode,
+    /// The server needed older TLS ciphers; the toolbar says so.
+    pub older_tls: bool,
     /// What each held key was sent as, so its release matches whatever modifiers do meanwhile.
     held_keys: std::collections::HashMap<String, keymap::KeyAction>,
     /// Whether Alt has been pressed on the remote computer for the Mac Option key, which in
@@ -179,6 +181,7 @@ impl SessionView {
             modifiers: Modifiers::default(),
             platform_sent: None,
             keyboard,
+            older_tls: false,
             held_keys: Default::default(),
             alt_sent: false,
             share_clipboard,
@@ -332,7 +335,12 @@ impl SessionView {
                     self.certificate = Some((info, reply));
                 }
             }
-            SessionEvent::Connected { width, height } => {
+            SessionEvent::Connected {
+                width,
+                height,
+                older_tls,
+            } => {
+                self.older_tls = older_tls;
                 self.status = Status::Connected;
                 if !self.ever_connected {
                     self.run_test_typing(cx);

@@ -23,6 +23,9 @@ sha2 = "0.10"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 ironrdp-cliprdr = "0.9"
 socket2 = { version = "0.6", features = ["all"] }
+# The OS TLS library, for servers that only offer ciphers rustls leaves out.
+tokio-native-tls = "0.3"
+x509-cert = "0.3"
 
 [dev-dependencies]
 image = { version = "0.25", default-features = false, features = ["png"] }
