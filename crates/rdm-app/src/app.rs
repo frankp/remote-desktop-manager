@@ -3142,15 +3142,15 @@ impl RdmApp {
                                         .truncate()
                                         .child(line.file.clone()),
                                 )
-                                .children(notes.into_iter().map(|note| {
-                                    div()
-                                        .mt(px(3.))
-                                        .text_size(px(12.))
-                                        .text_color(c.text2)
-                                        .line_height(px(17.))
-                                        .child(note)
-                                }))
-                            }),
+                            })
+                            .children(notes.into_iter().map(|note| {
+                                div()
+                                    .mt(px(3.))
+                                    .text_size(px(12.))
+                                    .text_color(c.text2)
+                                    .line_height(px(17.))
+                                    .child(note)
+                            })),
                     ),
             );
         }
