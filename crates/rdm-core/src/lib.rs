@@ -2,10 +2,13 @@
 
 pub mod rdp_file;
 pub mod secrets;
+pub mod store;
 pub mod update;
 
+pub use store::Store;
+
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use anyhow::{Context as _, Result};
 use serde::{Deserialize, Serialize};
@@ -331,7 +334,8 @@ pub enum ThemeChoice {
     Dark,
 }
 
-/// Everything the app persists except passwords, as one JSON file.
+/// Everything the app persists except passwords. Stored in SQLite by [`Store`]; the JSON
+/// form is what versions before 0.1.3 used, and is still read to import it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Library {
     #[serde(default)]
@@ -378,19 +382,8 @@ impl Default for Library {
 }
 
 impl Library {
-    /// `<config dir>/rdm/library.json`, or `RDM_LIBRARY` when set.
-    pub fn default_path() -> PathBuf {
-        if let Some(path) = std::env::var_os("RDM_LIBRARY") {
-            return PathBuf::from(path);
-        }
-        dirs::config_dir()
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join("rdm")
-            .join("library.json")
-    }
-
-    /// Loads the library; a missing file is an empty library.
-    pub fn load(path: &Path) -> Result<Self> {
+    /// Loads a JSON library; a missing file is an empty library.
+    pub fn load_json(path: &Path) -> Result<Self> {
         match std::fs::read_to_string(path) {
             Ok(text) => {
                 let mut library: Library = serde_json::from_str(&text)
@@ -404,7 +397,7 @@ impl Library {
     }
 
     /// Writes to a temporary file first so a crash cannot leave half a library.
-    pub fn save(&self, path: &Path) -> Result<()> {
+    pub fn save_json(&self, path: &Path) -> Result<()> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -613,8 +606,8 @@ mod tests {
         library
             .trusted_certificates
             .insert("sql.example:3389".into(), "AA:BB".into());
-        library.save(&path).unwrap();
-        assert_eq!(Library::load(&path).unwrap(), library);
+        library.save_json(&path).unwrap();
+        assert_eq!(Library::load_json(&path).unwrap(), library);
     }
 
     #[test]
@@ -626,7 +619,7 @@ mod tests {
             r#"{"connections":[{"id":"a","name":"n","host":"h","port":3389}]}"#,
         )
         .unwrap();
-        let library = Library::load(&path).unwrap();
+        let library = Library::load_json(&path).unwrap();
         assert!(library.connections[0].resize_with_window);
         assert!(library.connections[0].share_clipboard);
         assert!(library.connections[0].auto_reconnect);
@@ -648,7 +641,7 @@ mod tests {
                 "username":"admin","share_clipboard":false}]}"#,
         )
         .unwrap();
-        let mut library = Library::load(&path).unwrap();
+        let mut library = Library::load_json(&path).unwrap();
         let connection = library.connections[0].clone();
         assert!(!connection.inherits(Setting::Account));
         assert!(!connection.inherits(Setting::Clipboard));
@@ -668,8 +661,8 @@ mod tests {
         assert!(!resolved.share_clipboard, "its own value");
         assert_eq!(resolved.username, "admin");
         // Saved files are not converted twice.
-        library.save(&path).unwrap();
-        let reloaded = Library::load(&path).unwrap();
+        library.save_json(&path).unwrap();
+        let reloaded = Library::load_json(&path).unwrap();
         assert_eq!(reloaded.connections[0].inherit, connection.inherit);
     }
 
@@ -746,8 +739,8 @@ mod tests {
             1,
             "ungrouped connections cannot have a colour"
         );
-        library.save(&path).unwrap();
-        let mut library = Library::load(&path).unwrap();
+        library.save_json(&path).unwrap();
+        let mut library = Library::load_json(&path).unwrap();
         let in_group = library
             .connections
             .iter()
@@ -836,7 +829,7 @@ mod tests {
     fn missing_file_is_an_empty_library() {
         let dir = tempfile::tempdir().unwrap();
         assert_eq!(
-            Library::load(&dir.path().join("none.json")).unwrap(),
+            Library::load_json(&dir.path().join("none.json")).unwrap(),
             Library::default()
         );
     }
@@ -846,7 +839,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("library.json");
         std::fs::write(&path, "{ not json").unwrap();
-        assert!(Library::load(&path).is_err());
+        assert!(Library::load_json(&path).is_err());
     }
 
     #[test]
