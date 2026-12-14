@@ -818,6 +818,7 @@ impl Render for SessionView {
 
         div()
             .id("session")
+            .key_context(crate::menus::SESSION_CONTEXT)
             .relative()
             .size_full()
             // Dark in both themes, like the bezel around a screen.

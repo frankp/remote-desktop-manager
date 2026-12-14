@@ -336,6 +336,9 @@ pub enum ThemeChoice {
 pub struct Library {
     #[serde(default)]
     pub theme: ThemeChoice,
+    /// Whether release builds look for a new version at start-up and once a day.
+    #[serde(default = "yes")]
+    pub check_for_updates: bool,
     #[serde(default)]
     pub connections: Vec<Connection>,
     /// Endpoint (`host:port`) to the SHA-256 fingerprint the user chose to trust.
@@ -363,6 +366,7 @@ impl Default for Library {
     fn default() -> Self {
         Self {
             theme: ThemeChoice::default(),
+            check_for_updates: true,
             connections: Vec::new(),
             trusted_certificates: BTreeMap::new(),
             collapsed_groups: BTreeSet::new(),
@@ -605,6 +609,7 @@ mod tests {
         let path = dir.path().join("nested").join("library.json");
         let mut library = sample();
         library.theme = ThemeChoice::Dark;
+        library.check_for_updates = false;
         library
             .trusted_certificates
             .insert("sql.example:3389".into(), "AA:BB".into());
@@ -626,6 +631,7 @@ mod tests {
         assert!(library.connections[0].share_clipboard);
         assert!(library.connections[0].auto_reconnect);
         assert_eq!(library.theme, ThemeChoice::System);
+        assert!(library.check_for_updates);
         assert!(!library.connections[0].favorite);
         assert_eq!(library.connections[0].keyboard, KeyboardMode::Characters);
         assert_eq!(library.version, LIBRARY_VERSION);

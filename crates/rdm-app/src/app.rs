@@ -6,7 +6,7 @@ use std::sync::OnceLock;
 
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem};
+use gpui_kit::component::menu::{AppMenuBar, ContextMenuExt as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::radio::{Radio, RadioGroup};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Icon, IconName, TitleBar};
@@ -18,6 +18,7 @@ use rdm_core::{
 };
 use rdm_session::ConnectParams;
 
+use crate::menus::{self, APP_NAME};
 use crate::session_view::{CertificateTrusted, RECONNECT_ATTEMPTS, Reconnect, SessionView, Status};
 use crate::theme::{self, Colors, MONO, SANS};
 
@@ -210,6 +211,24 @@ struct Update {
     dialog: bool,
 }
 
+/// The result of the last update check asked for from Settings or the menu.
+enum UpdateCheck {
+    Checking,
+    UpToDate,
+    Found(String),
+    Failed(String),
+}
+
+/// Asks the update feed whether there is a newer version for this copy of the app.
+async fn check_feed(feed: String) -> anyhow::Result<Option<crate::updater::Offer>> {
+    runtime()
+        .spawn(async move {
+            let install = crate::updater::Install::detect();
+            crate::updater::check(&feed, &install).await
+        })
+        .await?
+}
+
 enum UpdateState {
     Available,
     /// Downloading, from 0 to 1.
@@ -309,7 +328,13 @@ pub struct RdmApp {
     /// What the last import did, file by file, shown until dismissed.
     import_report: Option<Vec<ImportLine>>,
     update: Option<Update>,
+    /// The last update check started by hand, shown in Settings.
+    update_check: Option<UpdateCheck>,
     palette: Option<Palette>,
+    settings: bool,
+    about: bool,
+    /// The menu bar drawn in the title bar on Windows and Linux; macOS has the system's.
+    menu_bar: Option<Entity<AppMenuBar>>,
     /// Holds keyboard focus when nothing else does, so app shortcuts always work.
     focus: FocusHandle,
     /// Connections opened from the palette without saving; gone when the app closes.
@@ -496,7 +521,11 @@ impl RdmApp {
             confirm_delete: None,
             import_report: None,
             update: None,
+            update_check: None,
             palette: None,
+            settings: false,
+            about: false,
+            menu_bar: None,
             focus: cx.focus_handle(),
             transient: Vec::new(),
             full_screen: false,
@@ -521,6 +550,10 @@ impl RdmApp {
         })
         .detach();
         theme::apply(this.library.theme, window, cx);
+        menus::set(this.library.theme, cx);
+        if cfg!(not(target_os = "macos")) {
+            this.menu_bar = Some(AppMenuBar::new(cx));
+        }
         this.watch_for_updates(cx);
         if cfg!(debug_assertions) && !load_failed {
             this.run_test_hooks(window, cx);
@@ -581,6 +614,8 @@ impl RdmApp {
                     .detach();
                 }
                 ("library", _) => self.show_library(window, cx),
+                ("settings", _) => self.open_settings(window, cx),
+                ("about", _) => self.open_about(window, cx),
                 ("filter", _) => self.filter.update(cx, |state, cx| {
                     state.set_value(argument.to_owned(), window, cx)
                 }),
@@ -639,6 +674,25 @@ impl RdmApp {
         self.library.theme = choice;
         theme::apply(choice, window, cx);
         self.save();
+        // The menus tick the theme in use.
+        menus::set(choice, cx);
+        if let Some(menu_bar) = &self.menu_bar {
+            menu_bar.update(cx, |menu_bar, cx| menu_bar.reload(cx));
+        }
+        cx.notify();
+    }
+
+    fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_dialogs(window, cx);
+        self.settings = true;
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    fn open_about(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_dialogs(window, cx);
+        self.about = true;
+        window.focus(&self.focus, cx);
         cx.notify();
     }
 
@@ -670,6 +724,8 @@ impl RdmApp {
             || self.sign_in.is_some()
             || self.confirm_delete.is_some()
             || self.import_report.is_some()
+            || self.settings
+            || self.about
     }
 
     /// Puts keyboard focus back on the session in front, or on the window itself.
@@ -689,6 +745,8 @@ impl RdmApp {
         self.sign_in = None;
         self.confirm_delete = None;
         self.import_report = None;
+        self.settings = false;
+        self.about = false;
         if let Some(update) = self.update.as_mut() {
             update.dialog = false;
         }
@@ -709,25 +767,24 @@ impl RdmApp {
                 .timer(std::time::Duration::from_secs(5))
                 .await;
             loop {
-                let feed = feed.clone();
-                let checked = runtime()
-                    .spawn(async move {
-                        let install = crate::updater::Install::detect();
-                        crate::updater::check(&feed, &install).await
-                    })
-                    .await;
-                match checked {
-                    Ok(Ok(Some(offer))) => {
-                        if this
-                            .update(cx, |this, cx| this.offer_update(offer, cx))
-                            .is_err()
-                        {
-                            return;
+                // Turned off in Settings: skip this check, and look again tomorrow.
+                let Ok(enabled) = this.read_with(cx, |this, _| this.library.check_for_updates)
+                else {
+                    return;
+                };
+                if enabled {
+                    match check_feed(feed.clone()).await {
+                        Ok(Some(offer)) => {
+                            if this
+                                .update(cx, |this, cx| this.offer_update(offer, cx))
+                                .is_err()
+                            {
+                                return;
+                            }
                         }
+                        Ok(None) => tracing::debug!("up to date"),
+                        Err(error) => tracing::info!(?error, "could not check for updates"),
                     }
-                    Ok(Ok(None)) => tracing::debug!("up to date"),
-                    Ok(Err(error)) => tracing::info!(?error, "could not check for updates"),
-                    Err(error) => tracing::info!(?error, "update check stopped"),
                 }
                 cx.background_executor()
                     .timer(std::time::Duration::from_secs(24 * 60 * 60))
@@ -754,6 +811,45 @@ impl RdmApp {
         if cfg!(debug_assertions) && std::env::var_os("RDM_TEST_UPDATE_INSTALL").is_some() {
             self.install_update(cx);
         }
+    }
+
+    /// Checks now, for Settings and the menu, and keeps the outcome to show there.
+    fn check_for_updates_now(&mut self, cx: &mut Context<Self>) {
+        let Some(feed) = crate::updater::feed() else {
+            return;
+        };
+        if matches!(self.update_check, Some(UpdateCheck::Checking)) {
+            return;
+        }
+        self.update_check = Some(UpdateCheck::Checking);
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let checked = check_feed(feed).await;
+            this.update(cx, |this, cx| {
+                this.update_check = Some(match checked {
+                    Ok(Some(offer)) => {
+                        let version = offer.manifest.version.clone();
+                        this.offer_update(offer, cx);
+                        UpdateCheck::Found(version)
+                    }
+                    Ok(None) => UpdateCheck::UpToDate,
+                    Err(error) => UpdateCheck::Failed(format!("{error:#}")),
+                });
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn set_check_for_updates(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.library.check_for_updates = enabled;
+        self.save();
+        // The daily check is asleep; look now rather than wait up to a day.
+        if enabled && self.update.is_none() {
+            self.check_for_updates_now(cx);
+        }
+        cx.notify();
     }
 
     fn show_update(&mut self, cx: &mut Context<Self>) {
@@ -1764,48 +1860,9 @@ impl RdmApp {
 
     fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let c = theme::colors(cx);
-        let current = self.library.theme;
         // Keeps a press on a control from starting a window drag.
         let no_drag =
             |_: &MouseDownEvent, window: &mut Window, _: &mut App| window.prevent_default();
-        let mut themes = div()
-            .flex()
-            .flex_none()
-            .h(px(26.))
-            .border_1()
-            .border_color(c.line2)
-            .rounded(px(5.))
-            .overflow_hidden()
-            .bg(c.ctl);
-        for (id, label, value) in [
-            ("theme-system", "System", ThemeChoice::System),
-            ("theme-light", "Light", ThemeChoice::Light),
-            ("theme-dark", "Dark", ThemeChoice::Dark),
-        ] {
-            let selected = value == current;
-            themes = themes.child(
-                div()
-                    .id(id)
-                    .flex()
-                    .items_center()
-                    .px(px(10.))
-                    .text_size(px(12.))
-                    .cursor_pointer()
-                    .when(selected, |el| {
-                        el.bg(c.sel)
-                            .text_color(c.strong)
-                            .font_weight(FontWeight::MEDIUM)
-                    })
-                    .when(!selected, |el| {
-                        el.text_color(c.mute).hover(|style| style.bg(c.sel2))
-                    })
-                    .child(label)
-                    .on_mouse_down(MouseButton::Left, no_drag)
-                    .on_click(
-                        cx.listener(move |this, _, window, cx| this.set_theme(value, window, cx)),
-                    ),
-            );
-        }
         let search = div()
             .id("quick-connect")
             .flex()
@@ -1859,9 +1916,25 @@ impl RdmApp {
                     .child(
                         div()
                             .flex_1()
-                            .truncate()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("Remote Desktop Manager"),
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .when_some(self.menu_bar.clone(), |el, menu_bar| {
+                                el.child(
+                                    div()
+                                        .flex_none()
+                                        .h(px(26.))
+                                        .on_mouse_down(MouseButton::Left, no_drag)
+                                        .child(menu_bar),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .truncate()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(APP_NAME),
+                            ),
                     )
                     .child(search)
                     .child(
@@ -1871,7 +1944,6 @@ impl RdmApp {
                             .justify_end()
                             .gap_2()
                             .children(self.render_update_button(cx))
-                            .child(themes)
                             .child(new_connection),
                     ),
             )
@@ -3490,6 +3562,280 @@ impl RdmApp {
         )
     }
 
+    fn render_settings(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let c = theme::colors(cx);
+        let current = self.library.theme;
+        let mut themes = div()
+            .flex()
+            .flex_none()
+            .h(px(28.))
+            .border_1()
+            .border_color(c.line2)
+            .rounded(px(5.))
+            .overflow_hidden()
+            .bg(c.ctl);
+        for (id, label, value) in [
+            ("theme-system", "System", ThemeChoice::System),
+            ("theme-light", "Light", ThemeChoice::Light),
+            ("theme-dark", "Dark", ThemeChoice::Dark),
+        ] {
+            let selected = value == current;
+            themes = themes.child(
+                div()
+                    .id(id)
+                    .flex()
+                    .items_center()
+                    .px(px(14.))
+                    .text_size(px(12.))
+                    .cursor_pointer()
+                    .when(selected, |el| {
+                        el.bg(c.sel)
+                            .text_color(c.strong)
+                            .font_weight(FontWeight::MEDIUM)
+                    })
+                    .when(!selected, |el| {
+                        el.text_color(c.mute).hover(|style| style.bg(c.sel2))
+                    })
+                    .child(label)
+                    .on_click(
+                        cx.listener(move |this, _, window, cx| this.set_theme(value, window, cx)),
+                    ),
+            );
+        }
+        // A label on the left, the control and any note under it on the right.
+        let row = |label: &'static str, control: AnyElement| {
+            div()
+                .flex()
+                .items_start()
+                .gap(px(16.))
+                .child(
+                    div()
+                        .w(px(110.))
+                        .flex_none()
+                        .pt(px(6.))
+                        .text_size(px(12.))
+                        .text_color(c.mute)
+                        .child(label),
+                )
+                .child(div().flex_1().min_w_0().child(control))
+        };
+        let section = |title: &'static str| {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(12.))
+                .child(heading(title, &c))
+        };
+        let appearance = section("APPEARANCE").child(row(
+            "Theme",
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .child(div().flex().child(themes))
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(c.faint)
+                        .child("System follows your computer's light or dark setting."),
+                )
+                .into_any_element(),
+        ));
+        let updates_control = if crate::updater::feed().is_none() {
+            div()
+                .pt(px(6.))
+                .text_size(px(12.))
+                .text_color(c.text2)
+                .child("This build doesn't look for updates.")
+                .into_any_element()
+        } else {
+            let checking = matches!(self.update_check, Some(UpdateCheck::Checking));
+            let status: Option<AnyElement> = match &self.update_check {
+                None => None,
+                Some(UpdateCheck::Checking) => Some(
+                    div()
+                        .text_color(c.mute)
+                        .child("Checking…")
+                        .into_any_element(),
+                ),
+                Some(UpdateCheck::UpToDate) => Some(
+                    div()
+                        .text_color(c.ok)
+                        .child("You have the latest version.")
+                        .into_any_element(),
+                ),
+                Some(UpdateCheck::Found(version)) => Some(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .text_color(c.text)
+                                .child(format!("Version {version} is available.")),
+                        )
+                        .child(
+                            button("settings-show-update", "Details…", Kind::Plain, &c)
+                                .h(px(24.))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.close_dialogs(window, cx);
+                                    this.show_update(cx);
+                                })),
+                        )
+                        .into_any_element(),
+                ),
+                Some(UpdateCheck::Failed(error)) => Some(
+                    div()
+                        .text_color(c.danger)
+                        .child(format!("Couldn't check: {error}"))
+                        .into_any_element(),
+                ),
+            };
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(10.))
+                .child(
+                    div().pt(px(4.)).child(
+                        Checkbox::new("check-for-updates")
+                            .label("Check for updates automatically")
+                            .checked(self.library.check_for_updates)
+                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                this.set_check_for_updates(*checked, cx)
+                            })),
+                    ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(10.))
+                        .text_size(px(12.))
+                        .child(
+                            button("check-now", "Check now", Kind::Plain, &c)
+                                .h(px(26.))
+                                .when(checking, |el| el.opacity(0.6))
+                                .on_click(
+                                    cx.listener(|this, _, _, cx| this.check_for_updates_now(cx)),
+                                ),
+                        )
+                        .children(status),
+                )
+                .into_any_element()
+        };
+        let updates = section("UPDATES")
+            .child(row("Updates", updates_control))
+            .child(row(
+                "Version",
+                div()
+                    .pt(px(6.))
+                    .text_size(px(12.))
+                    .text_color(c.text2)
+                    .font_family(MONO)
+                    .child(crate::updater::CURRENT_VERSION)
+                    .into_any_element(),
+            ));
+        modal(
+            &c,
+            Some(90.),
+            card("settings", 520., &c)
+                .child(
+                    div()
+                        .px(px(18.))
+                        .py(px(14.))
+                        .border_b_1()
+                        .border_color(c.line)
+                        .text_size(px(15.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(c.strong)
+                        .child("Settings"),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(22.))
+                        .px(px(18.))
+                        .py(px(18.))
+                        .child(appearance)
+                        .child(div().h(px(1.)).bg(c.line))
+                        .child(updates),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .justify_end()
+                        .px(px(18.))
+                        .py(px(12.))
+                        .border_t_1()
+                        .border_color(c.line)
+                        .child(button("settings-done", "Done", Kind::Primary, &c).on_click(
+                            cx.listener(|this, _, window, cx| this.close_dialogs(window, cx)),
+                        )),
+                ),
+        )
+    }
+
+    fn render_about(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let c = theme::colors(cx);
+        modal(
+            &c,
+            None,
+            card("about", 360., &c)
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap(px(6.))
+                        .px(px(24.))
+                        .pt(px(26.))
+                        .pb(px(20.))
+                        .child(
+                            div()
+                                .text_size(px(16.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(c.strong)
+                                .child(APP_NAME),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(c.mute)
+                                .child(format!("Version {}", crate::updater::CURRENT_VERSION)),
+                        )
+                        .child(
+                            div()
+                                .pt(px(8.))
+                                .text_size(px(12.))
+                                .text_color(c.text2)
+                                .text_center()
+                                .child("Remote desktop connections for macOS, Windows and Linux."),
+                        )
+                        .child(
+                            div()
+                                .pt(px(4.))
+                                .text_size(px(11.))
+                                .text_color(c.faint)
+                                .text_center()
+                                .child("Inter and JetBrains Mono fonts under the SIL Open Font License."),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .justify_center()
+                        .px(px(18.))
+                        .py(px(12.))
+                        .border_t_1()
+                        .border_color(c.line)
+                        .child(button("about-close", "Close", Kind::Plain, &c).on_click(
+                            cx.listener(|this, _, window, cx| this.close_dialogs(window, cx)),
+                        )),
+                ),
+        )
+    }
+
     fn render_import_report(
         &self,
         report: &[ImportLine],
@@ -3789,6 +4135,47 @@ impl Render for RdmApp {
             .text_color(c.text)
             .font_family(SANS)
             .text_size(px(13.))
+            .key_context("RdmApp")
+            .on_action(cx.listener(|this, _: &menus::OpenSettings, window, cx| {
+                this.open_settings(window, cx)
+            }))
+            .on_action(
+                cx.listener(|this, _: &menus::About, window, cx| this.open_about(window, cx)),
+            )
+            .on_action(cx.listener(|this, _: &menus::CheckForUpdates, window, cx| {
+                this.open_settings(window, cx);
+                this.check_for_updates_now(cx);
+            }))
+            .on_action(
+                cx.listener(|this, _: &menus::NewConnection, window, cx| {
+                    this.edit(None, window, cx)
+                }),
+            )
+            .on_action(cx.listener(|this, _: &menus::ImportRdpFiles, window, cx| {
+                this.choose_rdp_files(window, cx)
+            }))
+            .on_action(
+                cx.listener(|this, _: &menus::ShowLibrary, window, cx| {
+                    this.show_library(window, cx)
+                }),
+            )
+            .on_action(cx.listener(|this, _: &menus::UseSystemTheme, window, cx| {
+                this.set_theme(ThemeChoice::System, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &menus::UseLightTheme, window, cx| {
+                this.set_theme(ThemeChoice::Light, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &menus::UseDarkTheme, window, cx| {
+                this.set_theme(ThemeChoice::Dark, window, cx)
+            }))
+            .on_action(|_: &menus::Minimize, window, _| window.minimize_window())
+            .on_action(|_: &menus::Zoom, window, _| window.zoom_window())
+            // Only with a session in front, so the menu item is greyed out otherwise.
+            .when_some(self.active_tab, |el, index| {
+                el.on_action(cx.listener(move |this, _: &menus::Disconnect, window, cx| {
+                    this.close_tab(index, window, cx)
+                }))
+            })
             .on_action(cx.listener(|this, _: &ToggleFullScreen, window, cx| {
                 this.toggle_full_screen(window, cx)
             }))
@@ -3874,6 +4261,10 @@ impl Render for RdmApp {
                     el.child(self.render_import_report(report, cx))
                 } else if let Some(update) = self.update.as_ref().filter(|u| u.dialog) {
                     el.child(self.render_update(update, cx))
+                } else if self.settings {
+                    el.child(self.render_settings(cx))
+                } else if self.about {
+                    el.child(self.render_about(cx))
                 } else {
                     el
                 }

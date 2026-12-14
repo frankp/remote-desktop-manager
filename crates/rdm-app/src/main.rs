@@ -1,6 +1,7 @@
 mod app;
 mod cursor;
 mod keymap;
+mod menus;
 mod session_view;
 mod theme;
 mod tiles;
@@ -18,6 +19,7 @@ fn main() {
         .run(move |cx| {
             gpui_kit::init(cx);
             app::bind_keys(cx);
+            menus::init(cx);
             theme::load_fonts(cx);
             // The app draws its own title bar so it takes the theme's colours; the system only
             // adds the window buttons.
