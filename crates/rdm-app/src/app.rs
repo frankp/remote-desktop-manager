@@ -7,10 +7,11 @@ use std::sync::OnceLock;
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem};
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Icon, IconName, TitleBar};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use rdm_core::{Connection, Library, ThemeChoice, secrets};
+use rdm_core::{Connection, Library, TagColor, ThemeChoice, secrets};
 use rdm_session::ConnectParams;
 
 use crate::session_view::{CertificateTrusted, RECONNECT_ATTEMPTS, Reconnect, SessionView, Status};
@@ -81,10 +82,11 @@ fn palette_items(library: &Library, query: &str) -> Vec<PaletteItem> {
                 || c.host.to_lowercase().contains(&needle)
         })
         .collect();
-    // Names that start with the query first, then alphabetical.
+    // Names that start with the query first, then favourites, then alphabetical.
     matches.sort_by_key(|c| {
         (
             !c.name.to_lowercase().starts_with(&needle),
+            !c.favorite,
             c.name.to_lowercase(),
         )
     });
@@ -130,8 +132,12 @@ struct GroupView {
     key: String,
     title: String,
     expanded: bool,
+    color: Option<TagColor>,
     connections: Vec<Connection>,
 }
+
+/// The Favourites section's key in `collapsed_groups`; no typed group name can start with \u{1}.
+const FAVORITES_KEY: &str = "\u{1}favorites";
 
 /// Whether a connection matches the filter text (already lower-cased).
 fn matches_filter(connection: &Connection, needle: &str) -> bool {
@@ -150,30 +156,41 @@ fn matches_filter(connection: &Connection, needle: &str) -> bool {
 /// a match is never hidden inside a collapsed group.
 fn group_views(library: &Library, filter: &str) -> Vec<GroupView> {
     let needle = filter.trim().to_lowercase();
-    library
-        .grouped()
+    let favorites: Vec<Connection> = library
+        .favorites()
         .into_iter()
-        .filter_map(|(key, items)| {
-            let connections: Vec<Connection> = items
-                .into_iter()
-                .filter(|c| matches_filter(c, &needle))
-                .cloned()
-                .collect();
-            if connections.is_empty() {
-                return None;
-            }
-            Some(GroupView {
-                title: if key.is_empty() {
-                    "Ungrouped".to_owned()
-                } else {
-                    key.clone()
-                },
-                expanded: !needle.is_empty() || !library.collapsed_groups.contains(&key),
-                key,
-                connections,
-            })
+        .filter(|c| matches_filter(c, &needle))
+        .cloned()
+        .collect();
+    let favorites = (!favorites.is_empty()).then(|| GroupView {
+        key: FAVORITES_KEY.to_owned(),
+        title: "Favourites".to_owned(),
+        expanded: !needle.is_empty() || !library.collapsed_groups.contains(FAVORITES_KEY),
+        color: None,
+        connections: favorites,
+    });
+    let groups = library.grouped().into_iter().filter_map(|(key, items)| {
+        let connections: Vec<Connection> = items
+            .into_iter()
+            .filter(|c| matches_filter(c, &needle))
+            .cloned()
+            .collect();
+        if connections.is_empty() {
+            return None;
+        }
+        Some(GroupView {
+            title: if key.is_empty() {
+                "Ungrouped".to_owned()
+            } else {
+                key.clone()
+            },
+            expanded: !needle.is_empty() || !library.collapsed_groups.contains(&key),
+            color: library.group_colors.get(&key).copied(),
+            key,
+            connections,
         })
-        .collect()
+    });
+    favorites.into_iter().chain(groups).collect()
 }
 
 fn runtime() -> &'static tokio::runtime::Runtime {
@@ -284,6 +301,34 @@ fn dot(color: Hsla) -> Div {
 
 fn icon(name: IconName, color: Hsla) -> Icon {
     Icon::new(name).size(px(14.)).text_color(color)
+}
+
+/// A filled star for favourites, an outline one for "not a favourite".
+fn star(filled: bool, color: Hsla) -> Icon {
+    icon(IconName::Search, color).path(if filled {
+        "icons/star-fill.svg"
+    } else {
+        "icons/star.svg"
+    })
+}
+
+/// A group colour's small square.
+fn swatch(color: Hsla) -> Div {
+    div().size(px(8.)).rounded(px(2.)).flex_none().bg(color)
+}
+
+/// The group name as a coloured badge, so the environment is plain wherever a session shows.
+fn group_badge(group: &str, tag: theme::Tag) -> Div {
+    div()
+        .flex_none()
+        .px(px(6.))
+        .py(px(3.))
+        .rounded(px(4.))
+        .bg(tag.badge_bg)
+        .text_color(tag.badge_text)
+        .text_size(px(10.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .child(group.to_uppercase())
 }
 
 /// The app's button: compact, bordered, in one of three weights.
@@ -499,6 +544,16 @@ impl RdmApp {
                 ("signin", Some(id)) => self.ask_sign_in(&id, window, cx),
                 ("delete", Some(id)) => self.ask_delete(&id, window, cx),
                 ("duplicate", Some(id)) => self.duplicate(&id, window, cx),
+                ("favorite", Some(id)) => self.toggle_favorite(&id, window, cx),
+                // colour:<group>=<red|orange|…>
+                ("colour", _) => {
+                    if let Some((group, name)) = argument.split_once('=') {
+                        let color = TagColor::ALL
+                            .into_iter()
+                            .find(|c| c.label().eq_ignore_ascii_case(name));
+                        self.set_group_color(group, color, cx);
+                    }
+                }
                 _ => {}
             }
         }
@@ -1104,6 +1159,59 @@ impl RdmApp {
         self.close_dialogs(window, cx);
     }
 
+    fn toggle_favorite(&mut self, connection_id: &str, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(connection) = self
+            .library
+            .connections
+            .iter_mut()
+            .find(|c| c.id == connection_id)
+        {
+            connection.favorite = !connection.favorite;
+            self.save();
+            cx.notify();
+        }
+    }
+
+    fn set_group_color(&mut self, group: &str, color: Option<TagColor>, cx: &mut Context<Self>) {
+        self.library.set_group_color(group, color);
+        self.save();
+        cx.notify();
+    }
+
+    /// The colour of the group a connection is in, as drawn in the current theme.
+    fn tag_for(&self, connection_id: &str, cx: &App) -> Option<(String, theme::Tag)> {
+        let connection = self.connection(connection_id)?;
+        let color = self.library.color_of(connection)?;
+        Some((connection.group.clone(), theme::tag(color, cx)))
+    }
+
+    /// The right-click menu on a group heading: its colour.
+    fn group_menu(
+        &self,
+        group: &str,
+        cx: &mut Context<Self>,
+    ) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
+        let app = cx.weak_entity();
+        let group = group.to_owned();
+        let current = self.library.group_colors.get(&group).copied();
+        move |menu, _, _| {
+            let item = |label: &'static str, color: Option<TagColor>| {
+                let (app, group) = (app.clone(), group.clone());
+                PopupMenuItem::new(label)
+                    .checked(current == color)
+                    .on_click(move |_, _, cx| {
+                        app.update(cx, |this, cx| this.set_group_color(&group, color, cx))
+                            .ok();
+                    })
+            };
+            let mut menu = menu.label("Colour").item(item("None", None));
+            for color in TagColor::ALL {
+                menu = menu.item(item(color.label(), Some(color)));
+            }
+            menu
+        }
+    }
+
     fn toggle_group(&mut self, key: &str, cx: &mut Context<Self>) {
         if !self.library.collapsed_groups.remove(key) {
             self.library.collapsed_groups.insert(key.to_owned());
@@ -1124,6 +1232,7 @@ impl RdmApp {
         let app = cx.weak_entity();
         let id = connection_id.to_owned();
         let open = self.tab_for(connection_id).is_some();
+        let favorite = self.connection(connection_id).is_some_and(|c| c.favorite);
         move |menu, _, _| {
             let item = |label: &'static str, handler: Handler| {
                 let (app, id) = (app.clone(), id.clone());
@@ -1145,6 +1254,14 @@ impl RdmApp {
                 }))
             };
             menu.separator()
+                .item(item(
+                    if favorite {
+                        "Remove from favourites"
+                    } else {
+                        "Add to favourites"
+                    },
+                    |this, id, window, cx| this.toggle_favorite(id, window, cx),
+                ))
                 .item(item("Edit", |this, id, window, cx| {
                     this.edit(Some(id), window, cx)
                 }))
@@ -1305,40 +1422,50 @@ impl RdmApp {
         }
         for (index, group) in groups.into_iter().enumerate() {
             let key = group.key.clone();
-            list = list.child(
-                div()
-                    .id(SharedString::from(format!("group-{}", group.key)))
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .gap(px(6.))
-                    .h(px(26.))
-                    .px(px(8.))
-                    .when(index > 0, |el| el.mt(px(8.)))
-                    .rounded(px(5.))
-                    .cursor_pointer()
-                    .text_size(px(12.))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(c.mute)
-                    .hover(|style| style.bg(c.sel2))
-                    .child(icon(
-                        if group.expanded {
-                            IconName::ChevronDown
-                        } else {
-                            IconName::ChevronRight
-                        },
-                        c.mute,
-                    ))
-                    .child(div().flex_1().truncate().child(group.title.clone()))
-                    .when(!group.expanded, |el| {
-                        el.child(
-                            div()
-                                .text_size(px(11.))
-                                .child(group.connections.len().to_string()),
-                        )
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| this.toggle_group(&key, cx))),
-            );
+            let is_favorites = group.key == FAVORITES_KEY;
+            let has_menu = !is_favorites && !group.key.is_empty();
+            let group_swatch = group.color.map(|color| theme::tag(color, cx).swatch);
+            let heading = div()
+                .id(SharedString::from(format!("group-{}", group.key)))
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(6.))
+                .h(px(26.))
+                .px(px(8.))
+                .when(index > 0, |el| el.mt(px(8.)))
+                .rounded(px(5.))
+                .cursor_pointer()
+                .text_size(px(12.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(c.mute)
+                .hover(|style| style.bg(c.sel2))
+                .child(icon(
+                    if group.expanded {
+                        IconName::ChevronDown
+                    } else {
+                        IconName::ChevronRight
+                    },
+                    c.mute,
+                ))
+                .when(is_favorites, |el| {
+                    el.child(star(true, c.warndot).size(px(12.)))
+                })
+                .child(div().flex_1().truncate().child(group.title.clone()))
+                .when(!group.expanded, |el| {
+                    el.child(
+                        div()
+                            .text_size(px(11.))
+                            .child(group.connections.len().to_string()),
+                    )
+                })
+                .when_some(group_swatch, |el, color| el.child(swatch(color)))
+                .on_click(cx.listener(move |this, _, _, cx| this.toggle_group(&key, cx)));
+            list = if has_menu {
+                list.child(heading.context_menu(self.group_menu(&group.key, cx)))
+            } else {
+                list.child(heading)
+            };
             if !group.expanded {
                 continue;
             }
@@ -1428,7 +1555,7 @@ impl RdmApp {
 
     fn render_tabs(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let c = theme::colors(cx);
-        let tab = |id: ElementId, active: bool| {
+        let tab = |id: ElementId, active: bool, stripe: Option<Hsla>| {
             div()
                 .id(id)
                 .flex()
@@ -1442,19 +1569,23 @@ impl RdmApp {
                 .cursor_pointer()
                 .map(|el| {
                     if active {
-                        el.bg(c.bg).text_color(c.strong).child(
-                            div()
-                                .absolute()
-                                .top_0()
-                                .left_0()
-                                .right_0()
-                                .h(px(2.))
-                                .bg(c.accent),
-                        )
+                        el.bg(c.bg).text_color(c.strong)
                     } else {
                         el.text_color(c.mute)
                             .hover(|style| style.text_color(c.text))
                     }
+                })
+                // A group colour marks every tab of that group; otherwise only the active tab is marked.
+                .when_some(stripe.or(active.then_some(c.accent)), |el, color| {
+                    el.child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .right_0()
+                            .h(px(2.))
+                            .bg(color),
+                    )
                 })
         };
         let mut bar = div()
@@ -1466,45 +1597,51 @@ impl RdmApp {
             .bg(c.panel)
             .overflow_hidden()
             .child(
-                tab("tab-library".into(), self.active_tab.is_none())
+                tab("tab-library".into(), self.active_tab.is_none(), None)
                     .child("Connections")
                     .on_click(cx.listener(|this, _, window, cx| this.show_library(window, cx))),
             );
         for (index, session) in self.tabs.iter().enumerate() {
             let view = session.view.read(cx);
+            let stripe = self
+                .tag_for(&session.connection_id, cx)
+                .map(|(_, tag)| tag.swatch);
             let (status, note) = match &view.status {
                 Status::Connected => (c.okdot, None),
                 Status::Connecting => (c.warndot, Some(("connecting", c.warn))),
                 Status::Reconnecting { .. } => (c.warndot, Some(("reconnecting", c.warn))),
                 Status::Ended(_) => (c.idle, Some(("ended", c.mute))),
             };
-            bar =
-                bar.child(
-                    tab(("tab", index).into(), self.active_tab == Some(index))
-                        .child(dot(status))
-                        .child(view.title.clone())
-                        .when_some(note, |el, (text, color)| {
-                            el.child(div().text_size(px(11.)).text_color(color).child(text))
-                        })
-                        .child(
-                            div()
-                                .id(("close-tab", index))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .size(px(18.))
-                                .rounded(px(4.))
-                                .hover(|style| style.bg(c.sel))
-                                .child(icon(IconName::Close, c.faint).size(px(12.)))
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    cx.stop_propagation();
-                                    this.close_tab(index, window, cx);
-                                })),
-                        )
+            bar = bar.child(
+                tab(
+                    ("tab", index).into(),
+                    self.active_tab == Some(index),
+                    stripe,
+                )
+                .child(dot(status))
+                .child(view.title.clone())
+                .when_some(note, |el, (text, color)| {
+                    el.child(div().text_size(px(11.)).text_color(color).child(text))
+                })
+                .child(
+                    div()
+                        .id(("close-tab", index))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .size(px(18.))
+                        .rounded(px(4.))
+                        .hover(|style| style.bg(c.sel))
+                        .child(icon(IconName::Close, c.faint).size(px(12.)))
                         .on_click(cx.listener(move |this, _, window, cx| {
-                            this.activate_tab(index, window, cx)
+                            cx.stop_propagation();
+                            this.close_tab(index, window, cx);
                         })),
-                );
+                )
+                .on_click(
+                    cx.listener(move |this, _, window, cx| this.activate_tab(index, window, cx)),
+                ),
+            );
         }
         bar
     }
@@ -1541,6 +1678,9 @@ impl RdmApp {
             .border_b_1()
             .border_color(c.line)
             .bg(c.panel2)
+            .when_some(self.tag_for(&id, cx), |el, (group, tag)| {
+                el.child(group_badge(&group, tag))
+            })
             .child(
                 div()
                     .flex_none()
@@ -1632,9 +1772,9 @@ impl RdmApp {
         };
         const COLUMNS: [(&str, f32); 6] = [
             ("NAME", 0.19),
-            ("ADDRESS", 0.25),
+            ("ADDRESS", 0.22),
             ("USER", 0.15),
-            ("GROUP", 0.13),
+            ("GROUP", 0.16),
             ("LAST CONNECTED", 0.16),
             ("STATUS", 0.12),
         ];
@@ -1692,9 +1832,15 @@ impl RdmApp {
                     .when(!selected, |el| el.hover(|style| style.bg(c.panel2)))
                     .child(
                         cell(0)
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(c.strong)
-                            .child(connection.name.clone()),
+                            .child(div().truncate().child(connection.name.clone()))
+                            .when(connection.favorite, |el| {
+                                el.child(star(true, c.warndot).size(px(12.)))
+                            }),
                     )
                     .child(
                         cell(1)
@@ -1709,12 +1855,18 @@ impl RdmApp {
                     }))
                     .child(
                         cell(3)
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
                             .text_color(c.text2)
-                            .child(if connection.group.is_empty() {
+                            .when_some(self.library.color_of(connection), |el, color| {
+                                el.child(swatch(theme::tag(color, cx).swatch))
+                            })
+                            .child(div().truncate().child(if connection.group.is_empty() {
                                 "—".to_owned()
                             } else {
                                 connection.group.clone()
-                            }),
+                            })),
                     )
                     .child(cell(4).text_color(c.mute).child(last))
                     .child(
@@ -1818,6 +1970,8 @@ impl RdmApp {
         };
         let id = connection.id.clone();
         let edit_id = connection.id.clone();
+        let favorite_id = connection.id.clone();
+        let favorite = connection.favorite;
         let open = self.tab_for(&connection.id).is_some();
         let trusted = self
             .library
@@ -1873,6 +2027,21 @@ impl RdmApp {
                         button("details-edit", "Edit", Kind::Plain, &c).on_click(cx.listener(
                             move |this, _, window, cx| this.edit(Some(&edit_id), window, cx),
                         )),
+                    )
+                    .child(
+                        button("details-favorite", "", Kind::Plain, &c)
+                            .tooltip(move |window, cx| {
+                                Tooltip::new(if favorite {
+                                    "Remove from favourites"
+                                } else {
+                                    "Add to favourites"
+                                })
+                                .build(window, cx)
+                            })
+                            .child(star(favorite, if favorite { c.warndot } else { c.mute }))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.toggle_favorite(&favorite_id, window, cx)
+                            })),
                     ),
             )
             .child(
@@ -1896,14 +2065,27 @@ impl RdmApp {
                                 connection.account()
                             },
                         ),
-                        pair(
-                            "Group",
-                            if connection.group.is_empty() {
-                                "None".into()
-                            } else {
-                                connection.group.clone()
-                            },
-                        ),
+                        div()
+                            .w(relative(0.5))
+                            .flex_none()
+                            .child(div().text_size(px(11.)).text_color(c.mute).child("Group"))
+                            .child(
+                                div()
+                                    .mt(px(2.))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .when_some(self.library.color_of(connection), |el, color| {
+                                        el.child(swatch(theme::tag(color, cx).swatch))
+                                    })
+                                    .child(div().truncate().child(
+                                        if connection.group.is_empty() {
+                                            "None".to_owned()
+                                        } else {
+                                            connection.group.clone()
+                                        },
+                                    )),
+                            ),
                     ))
                     .child(grid(
                         pair(
@@ -2353,6 +2535,7 @@ impl RdmApp {
         let view = self.tabs[index].view.read(cx);
         let connected = matches!(view.status, Status::Connected);
         let title = view.title.clone();
+        let tag = self.tag_for(&self.tabs[index].connection_id, cx);
         let hint = if cfg!(target_os = "macos") {
             "⌃⌘F"
         } else {
@@ -2411,6 +2594,9 @@ impl RdmApp {
                                     }
                                 }))
                                 .child(dot(if connected { c.okdot } else { c.idle }))
+                                .when_some(tag, |el, (group, tag)| {
+                                    el.child(group_badge(&group, tag))
+                                })
                                 .child(div().font_weight(FontWeight::MEDIUM).child(title))
                                 .child(div().text_size(px(11.)).text_color(c.faint).child(hint))
                                 .when(connected, |el| {
@@ -2612,7 +2798,7 @@ impl Render for RdmApp {
 mod tests {
     // Not `super::*`: that would also import GPUI's own `test` attribute macro.
     use super::{PaletteAction, group_views, palette_items, parse_endpoint};
-    use rdm_core::{Connection, Library};
+    use rdm_core::{Connection, Library, TagColor};
 
     fn library() -> Library {
         let mut library = Library::default();
@@ -2697,5 +2883,37 @@ mod tests {
             "stg-sql"
         );
         assert!(group_views(&library, "nothing-like-this").is_empty());
+    }
+
+    #[test]
+    fn favourites_come_first_in_the_sidebar_and_the_palette() {
+        let mut library = library();
+        library.set_group_color("Production", Some(TagColor::Red));
+        let favorite = library
+            .connections
+            .iter_mut()
+            .find(|c| c.name == "stg-sql")
+            .unwrap();
+        favorite.favorite = true;
+        let views = group_views(&library, "");
+        assert_eq!(views[0].title, "Favourites");
+        assert_eq!(views[0].connections[0].name, "stg-sql");
+        // The favourite stays in its own group too, and colours follow the group.
+        assert!(
+            views
+                .iter()
+                .any(|g| g.title == "Staging" && g.connections.iter().any(|c| c.name == "stg-sql"))
+        );
+        assert_eq!(
+            views
+                .iter()
+                .find(|g| g.title == "Production")
+                .unwrap()
+                .color,
+            Some(TagColor::Red)
+        );
+        // Filtering drops the section when no favourite matches.
+        assert_ne!(group_views(&library, "corp")[0].title, "Favourites");
+        assert_eq!(palette_items(&library, "")[0].label, "stg-sql");
     }
 }

@@ -34,6 +34,9 @@ pub struct Connection {
     /// Unix time (seconds) of the last connection attempt.
     #[serde(default)]
     pub last_connected: Option<i64>,
+    /// Shown in the Favourites section at the top of the sidebar.
+    #[serde(default)]
+    pub favorite: bool,
 }
 
 fn yes() -> bool {
@@ -54,6 +57,7 @@ impl Connection {
             share_clipboard: true,
             auto_reconnect: true,
             last_connected: None,
+            favorite: false,
         }
     }
 
@@ -122,6 +126,41 @@ pub fn now_timestamp() -> i64 {
     chrono::Utc::now().timestamp()
 }
 
+/// A group's colour, shown on its connections' tabs and as a badge in the session toolbar,
+/// so that a production server is hard to mistake for a test one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TagColor {
+    Red,
+    Orange,
+    Yellow,
+    Green,
+    Blue,
+    Purple,
+}
+
+impl TagColor {
+    pub const ALL: [TagColor; 6] = [
+        TagColor::Red,
+        TagColor::Orange,
+        TagColor::Yellow,
+        TagColor::Green,
+        TagColor::Blue,
+        TagColor::Purple,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            TagColor::Red => "Red",
+            TagColor::Orange => "Orange",
+            TagColor::Yellow => "Yellow",
+            TagColor::Green => "Green",
+            TagColor::Blue => "Blue",
+            TagColor::Purple => "Purple",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ThemeChoice {
@@ -144,6 +183,9 @@ pub struct Library {
     /// Groups shown collapsed in the sidebar.
     #[serde(default)]
     pub collapsed_groups: std::collections::BTreeSet<String>,
+    /// Colour per group name. Ungrouped connections have none.
+    #[serde(default)]
+    pub group_colors: BTreeMap<String, TagColor>,
 }
 
 impl Library {
@@ -200,6 +242,35 @@ impl Library {
     /// name. Ungrouped connections come last under an empty name.
     /// Adds a copy of a connection with the same settings, named "<name> - copy"
     /// (then "- copy 2", and so on, if that name is taken). Returns the copy.
+    /// The colour of a connection's group, if it has one.
+    pub fn color_of(&self, connection: &Connection) -> Option<TagColor> {
+        if connection.group.is_empty() {
+            None
+        } else {
+            self.group_colors.get(&connection.group).copied()
+        }
+    }
+
+    /// Sets or clears a group's colour.
+    pub fn set_group_color(&mut self, group: &str, color: Option<TagColor>) {
+        match color {
+            Some(color) if !group.is_empty() => {
+                self.group_colors.insert(group.to_owned(), color);
+            }
+            _ => {
+                self.group_colors.remove(group);
+            }
+        }
+    }
+
+    /// Favourite connections sorted by name.
+    pub fn favorites(&self) -> Vec<&Connection> {
+        let mut favorites: Vec<&Connection> =
+            self.connections.iter().filter(|c| c.favorite).collect();
+        favorites.sort_by_key(|c| c.name.to_lowercase());
+        favorites
+    }
+
     pub fn duplicate(&mut self, id: &str) -> Option<Connection> {
         let original = self.get(id)?.clone();
         let taken = |name: &str| self.connections.iter().any(|c| c.name == name);
@@ -209,10 +280,12 @@ impl Library {
             name = format!("{} - copy {number}", original.name);
             number += 1;
         }
+        // The copy is usually a starting point for another computer, so it is not a favourite.
         let copy = Connection {
             id: Connection::new("", "").id,
             name,
             last_connected: None,
+            favorite: false,
             ..original
         };
         self.upsert(copy.clone());
@@ -284,6 +357,58 @@ mod tests {
         assert!(library.connections[0].share_clipboard);
         assert!(library.connections[0].auto_reconnect);
         assert_eq!(library.theme, ThemeChoice::System);
+        assert!(!library.connections[0].favorite);
+        assert!(library.group_colors.is_empty());
+    }
+
+    #[test]
+    fn group_colours_apply_to_grouped_connections_only_and_survive_a_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("library.json");
+        let mut library = sample();
+        library.set_group_color("Production", Some(TagColor::Red));
+        library.set_group_color("", Some(TagColor::Blue));
+        assert_eq!(
+            library.group_colors.len(),
+            1,
+            "ungrouped connections cannot have a colour"
+        );
+        library.save(&path).unwrap();
+        let mut library = Library::load(&path).unwrap();
+        let in_group = library
+            .connections
+            .iter()
+            .find(|c| c.group == "Production")
+            .unwrap()
+            .clone();
+        let loose = library
+            .connections
+            .iter()
+            .find(|c| c.group.is_empty())
+            .unwrap()
+            .clone();
+        assert_eq!(library.color_of(&in_group), Some(TagColor::Red));
+        assert_eq!(library.color_of(&loose), None);
+        library.set_group_color("Production", None);
+        assert_eq!(library.color_of(&in_group), None);
+    }
+
+    #[test]
+    fn favourites_are_listed_by_name_and_not_copied_by_duplicate() {
+        let mut library = sample();
+        for connection in &mut library.connections {
+            connection.favorite = true;
+        }
+        let names: Vec<&str> = library
+            .favorites()
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect();
+        let mut sorted = names.clone();
+        sorted.sort_by_key(|name| name.to_lowercase());
+        assert_eq!(names, sorted);
+        let id = library.connections[0].id.clone();
+        assert!(!library.duplicate(&id).unwrap().favorite);
     }
 
     #[test]

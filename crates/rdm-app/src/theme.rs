@@ -4,7 +4,7 @@ use std::borrow::Cow;
 
 use gpui_kit::component::{ActiveTheme as _, Theme, ThemeMode};
 use gpui_kit::*;
-use rdm_core::ThemeChoice;
+use rdm_core::{TagColor, ThemeChoice};
 
 pub const SANS: &str = "Inter";
 pub const MONO: &str = "JetBrains Mono";
@@ -108,6 +108,42 @@ fn light() -> Colors {
 }
 
 /// The palette for the mode that is active now.
+/// How a group colour is drawn.
+#[derive(Clone, Copy)]
+pub struct Tag {
+    /// Square in the sidebar, stripe on tabs.
+    pub swatch: Hsla,
+    /// Badge background and text.
+    pub badge_bg: Hsla,
+    pub badge_text: Hsla,
+}
+
+/// A group colour in the current theme. Badge text passes 4.5:1 on its background in both.
+pub fn tag(color: TagColor, cx: &App) -> Tag {
+    let dark = cx.theme().mode.is_dark();
+    let (swatch, dark_bg, dark_text, light_bg, light_text) = match color {
+        TagColor::Red => (0xe5534b, 0x3d1d21, 0xff9aa2, 0xfde2e1, 0xa3221b),
+        TagColor::Orange => (0xe5744f, 0x3a2018, 0xff9d7a, 0xfde6dc, 0xa03a14),
+        TagColor::Yellow => (0xd9a31c, 0x382d12, 0xf0c674, 0xfbefd0, 0x7a5200),
+        TagColor::Green => (0x3fb37f, 0x15301f, 0x7fdcaa, 0xdcf3e6, 0x19663f),
+        TagColor::Blue => (0x6aa6ff, 0x172a45, 0x8ab8ff, 0xdce8fd, 0x1f5fd0),
+        TagColor::Purple => (0xa77bf3, 0x2a1f45, 0xc6a8ff, 0xece3fd, 0x5b2fb0),
+    };
+    if dark {
+        Tag {
+            swatch: hex(swatch),
+            badge_bg: hex(dark_bg),
+            badge_text: hex(dark_text),
+        }
+    } else {
+        Tag {
+            swatch: hex(swatch),
+            badge_bg: hex(light_bg),
+            badge_text: hex(light_text),
+        }
+    }
+}
+
 pub fn colors(cx: &App) -> Colors {
     if cx.theme().mode.is_dark() {
         dark()
