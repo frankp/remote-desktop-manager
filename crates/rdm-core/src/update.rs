@@ -29,8 +29,9 @@ pub struct Asset {
 /// The kinds of install that can update themselves.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Platform {
-    /// An app bundle; the update is the bundle as a `.tar.gz`, for Apple Silicon and Intel.
-    MacOs,
+    /// An app bundle for the given CPU (`aarch64`); the update is the bundle as a `.tar.gz`.
+    /// Releases before 0.1.3 were universal and look for `macos-universal`.
+    MacOs(&'static str),
     /// An AppImage for the given CPU (`x86_64`, `aarch64`); the update is the AppImage.
     AppImage(&'static str),
 }
@@ -38,7 +39,7 @@ pub enum Platform {
 impl Platform {
     pub fn key(self) -> String {
         match self {
-            Platform::MacOs => "macos-universal".into(),
+            Platform::MacOs(arch) => format!("macos-{arch}"),
             Platform::AppImage(arch) => format!("linux-{arch}-appimage"),
         }
     }

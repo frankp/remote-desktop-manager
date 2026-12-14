@@ -5,8 +5,8 @@ is pushed, and published as a GitHub Release with:
 
 | File | For |
 |---|---|
-| `rdm-<version>-macos-universal.dmg` | macOS install (Apple Silicon and Intel) |
-| `rdm-<version>-macos-universal.app.tar.gz` | macOS self-update |
+| `rdm-<version>-macos-aarch64.dmg` | macOS install (Apple Silicon; Intel Macs are not supported) |
+| `rdm-<version>-macos-aarch64.app.tar.gz` | macOS self-update |
 | `rdm_<version>_amd64.deb`, `rdm_<version>_arm64.deb` | Debian and Ubuntu |
 | `rdm-<version>-linux-x86_64.AppImage`, `…-aarch64.AppImage` | other Linux; self-updates |
 | `latest.json` | the update manifest the app checks |
@@ -50,7 +50,7 @@ links to the release page instead. Builds made outside the release workflow do n
 
 ## Building locally
 
-- macOS: `packaging/macos/build.sh` (universal if both Rust targets are installed).
+- macOS: `packaging/macos/build.sh` (Apple Silicon).
 - Linux: `packaging/linux/build.sh` on Debian or Ubuntu with the build packages from
   `test/linux/check.sh`.
 - Set `RDM_UPDATE_FEED` while building to make the build check a feed; a `file://` URL

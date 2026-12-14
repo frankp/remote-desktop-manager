@@ -64,7 +64,7 @@ impl Install {
 
     fn platform(&self) -> Option<Platform> {
         match self {
-            Install::Bundle(_) => Some(Platform::MacOs),
+            Install::Bundle(_) => Some(Platform::MacOs(std::env::consts::ARCH)),
             Install::AppImage(_) => Some(Platform::AppImage(std::env::consts::ARCH)),
             Install::Manual => None,
         }

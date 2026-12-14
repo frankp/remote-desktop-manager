@@ -55,7 +55,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-apple-darwin,x86_64-apple-darwin
+          targets: aarch64-apple-darwin
       - uses: Swatinem/rust-cache@v2
       - name: Build the app and disk image
         run: packaging/macos/build.sh
@@ -136,8 +136,11 @@ jobs:
           git tag -l --format='%(contents)' "$GITHUB_REF_NAME" | sed '/^-----BEGIN/,$d' > notes.txt
           base="https://github.com/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME"
           page="https://github.com/$GITHUB_REPOSITORY/releases/tag/$GITHUB_REF_NAME"
+          # macos-universal is the name 0.1.1 and 0.1.2 (universal builds) look for, so they
+          # can still update; it now holds the Apple Silicon build.
           cargo run --release --locked -p rdm-release -- manifest "$VERSION" "$base" "$page" notes.txt dist/latest.json \
-            macos-universal=dist/rdm-$VERSION-macos-universal.app.tar.gz \
+            macos-aarch64=dist/rdm-$VERSION-macos-aarch64.app.tar.gz \
+            macos-universal=dist/rdm-$VERSION-macos-aarch64.app.tar.gz \
             linux-x86_64-appimage=dist/rdm-$VERSION-linux-x86_64.AppImage \
             linux-aarch64-appimage=dist/rdm-$VERSION-linux-aarch64.AppImage
       - name: Publish the release
