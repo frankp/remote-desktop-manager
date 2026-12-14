@@ -37,6 +37,22 @@ pub struct Connection {
     /// Shown in the Favourites section at the top of the sidebar.
     #[serde(default)]
     pub favorite: bool,
+    #[serde(default)]
+    pub keyboard: KeyboardMode,
+}
+
+/// How typing reaches the remote computer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum KeyboardMode {
+    /// Send the character typed, so text comes out right whatever layout either computer
+    /// uses. Shortcuts, arrows, function keys and the like still go by key position.
+    #[default]
+    Characters,
+    /// Send every key by its position, as a US keyboard would. Needed by programs that read
+    /// keys directly, such as virtual machine consoles and games; the remote keyboard
+    /// layout then decides what each key types.
+    Positions,
 }
 
 fn yes() -> bool {
@@ -58,6 +74,7 @@ impl Connection {
             auto_reconnect: true,
             last_connected: None,
             favorite: false,
+            keyboard: KeyboardMode::Characters,
         }
     }
 
@@ -358,6 +375,7 @@ mod tests {
         assert!(library.connections[0].auto_reconnect);
         assert_eq!(library.theme, ThemeChoice::System);
         assert!(!library.connections[0].favorite);
+        assert_eq!(library.connections[0].keyboard, KeyboardMode::Characters);
         assert!(library.group_colors.is_empty());
     }
 

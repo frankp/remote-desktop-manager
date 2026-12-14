@@ -102,9 +102,138 @@ pub fn platform_combo_scancode() -> u16 {
 
 pub const LEFT_META: u16 = 0xE05B;
 
+/// What one key press becomes on the remote computer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyAction {
+    Scancode(u16),
+    Character(char),
+}
+
+/// Modifier keys held on this computer when a key is pressed.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Held {
+    pub control: bool,
+    pub alt: bool,
+    pub platform: bool,
+}
+
+/// Decides how to send a key. `key` is GPUI's name for it (the character printed on it in
+/// this computer's layout, or a name such as "enter"); `key_char` is what it would type.
+/// `option_types` says Alt is the Mac Option key, which types characters rather than
+/// acting as Alt.
+pub fn translate(
+    key: &str,
+    key_char: Option<&str>,
+    held: Held,
+    mode: rdm_core::KeyboardMode,
+    option_types: bool,
+) -> Option<KeyAction> {
+    let typed = key_char
+        .and_then(|text| {
+            let mut chars = text.chars();
+            chars.next().filter(|_| chars.next().is_none())
+        })
+        .filter(|ch| !ch.is_control());
+    // Names like "enter", "space" and "f5" are keys, not text.
+    let named = key.chars().count() > 1;
+    let shortcut = held.control || held.platform || (held.alt && !option_types);
+    if mode == rdm_core::KeyboardMode::Characters && !named && !shortcut {
+        if let Some(ch) = typed {
+            // Option+key that types nothing new is a shortcut (Alt+key), not text.
+            if !held.alt || key_char != Some(key) {
+                return Some(KeyAction::Character(ch));
+            }
+        }
+    }
+    scancode(key)
+        .map(KeyAction::Scancode)
+        .or(typed.map(KeyAction::Character))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use rdm_core::KeyboardMode::{Characters, Positions};
+
+    fn held(control: bool, alt: bool, platform: bool) -> Held {
+        Held {
+            control,
+            alt,
+            platform,
+        }
+    }
+
+    #[test]
+    fn typing_sends_characters_so_any_layout_comes_out_right() {
+        let none = Held::default();
+        // German layout: the key printed Z, and Shift+7 typing "/".
+        assert_eq!(
+            translate("z", Some("z"), none, Characters, true),
+            Some(KeyAction::Character('z'))
+        );
+        assert_eq!(
+            translate("7", Some("/"), none, Characters, true),
+            Some(KeyAction::Character('/'))
+        );
+        assert_eq!(
+            translate("ü", Some("ü"), none, Characters, true),
+            Some(KeyAction::Character('ü'))
+        );
+        // Mac Option+L typing "@" on a German layout.
+        assert_eq!(
+            translate("l", Some("@"), held(false, true, false), Characters, true),
+            Some(KeyAction::Character('@'))
+        );
+    }
+
+    #[test]
+    fn shortcuts_and_named_keys_still_go_by_position() {
+        let none = Held::default();
+        assert_eq!(
+            translate("c", Some("c"), held(true, false, false), Characters, true),
+            Some(KeyAction::Scancode(0x2E))
+        );
+        assert_eq!(
+            translate("c", None, held(false, false, true), Characters, true),
+            Some(KeyAction::Scancode(0x2E))
+        );
+        assert_eq!(
+            translate("enter", Some("\r"), none, Characters, true),
+            Some(KeyAction::Scancode(0x1C))
+        );
+        assert_eq!(
+            translate("space", Some(" "), none, Characters, true),
+            Some(KeyAction::Scancode(0x39))
+        );
+        assert_eq!(
+            translate("tab", Some("\t"), none, Characters, true),
+            Some(KeyAction::Scancode(0x0F))
+        );
+        // Alt elsewhere, and Option+key that types the key itself, are Alt shortcuts.
+        assert_eq!(
+            translate("f", Some("f"), held(false, true, false), Characters, false),
+            Some(KeyAction::Scancode(0x21))
+        );
+        assert_eq!(
+            translate("f", Some("f"), held(false, true, false), Characters, true),
+            Some(KeyAction::Scancode(0x21))
+        );
+    }
+
+    #[test]
+    fn position_mode_uses_us_positions_and_falls_back_to_characters() {
+        let none = Held::default();
+        assert_eq!(
+            translate("z", Some("z"), none, Positions, true),
+            Some(KeyAction::Scancode(0x2C))
+        );
+        assert_eq!(
+            translate("ü", Some("ü"), none, Positions, true),
+            Some(KeyAction::Character('ü'))
+        );
+        assert_eq!(translate("no-such-key", None, none, Positions, true), None);
+    }
 
     #[test]
     fn letters_and_shifted_symbols_share_a_key() {

@@ -69,6 +69,12 @@ pub struct SessionView {
     /// so local shortcuts such as Cmd+K never reach the remote computer. Holds the key
     /// sent in its place, if any.
     platform_sent: Option<u16>,
+    keyboard: rdm_core::KeyboardMode,
+    /// What each held key was sent as, so its release matches whatever modifiers do meanwhile.
+    held_keys: std::collections::HashMap<String, keymap::KeyAction>,
+    /// Whether Alt has been pressed on the remote computer for the Mac Option key, which in
+    /// character mode is held back until a shortcut or click needs it.
+    alt_sent: bool,
     /// Whether clipboard text is shared with the remote computer.
     share_clipboard: bool,
     /// The clipboard text last exchanged, so a change is offered once and not echoed back.
@@ -117,6 +123,7 @@ impl SessionView {
         trusted_fingerprint: Option<String>,
         follow_window: bool,
         share_clipboard: bool,
+        keyboard: rdm_core::KeyboardMode,
         reconnect: Option<Reconnect>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -171,6 +178,9 @@ impl SessionView {
             painted: Rc::new(Cell::new(Bounds::default())),
             modifiers: Modifiers::default(),
             platform_sent: None,
+            keyboard,
+            held_keys: Default::default(),
+            alt_sent: false,
             share_clipboard,
             last_clipboard: None,
             has_focus: true,
@@ -324,6 +334,9 @@ impl SessionView {
             }
             SessionEvent::Connected { width, height } => {
                 self.status = Status::Connected;
+                if !self.ever_connected {
+                    self.run_test_typing(cx);
+                }
                 self.ever_connected = true;
                 self.remote_size = size(width, height);
             }
@@ -454,6 +467,10 @@ impl SessionView {
             _ => return,
         };
         self.mouse_move(position);
+        if pressed {
+            // Option+click is Alt+click.
+            self.send_held_alt();
+        }
         self.session
             .input(InputEvent::MouseButton { button, pressed });
     }
@@ -516,6 +533,67 @@ impl SessionView {
         self.session.send(SessionCommand::ReleaseInput);
         self.modifiers = Modifiers::default();
         self.platform_sent = None;
+        self.held_keys.clear();
+        self.alt_sent = false;
+    }
+
+    /// In character mode on a Mac, Option types characters, so Alt is only sent once a
+    /// shortcut or a click needs it.
+    /// Debug builds only: `RDM_TEST_TYPE=<text>` types the text into the session a few seconds
+    /// after connecting, as key presses from a layout whose keys print those characters.
+    /// `\n` presses Enter.
+    fn run_test_typing(&self, cx: &mut Context<Self>) {
+        let Some(text) = std::env::var("RDM_TEST_TYPE")
+            .ok()
+            .filter(|_| cfg!(debug_assertions))
+        else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(5)).await;
+            this.update(cx, |this, _| {
+                for ch in text.chars() {
+                    let keystroke = if ch == '\n' {
+                        Keystroke {
+                            modifiers: Modifiers::default(),
+                            key: "enter".into(),
+                            key_char: None,
+                        }
+                    } else {
+                        Keystroke {
+                            modifiers: Modifiers::default(),
+                            key: ch.to_lowercase().to_string(),
+                            key_char: Some(ch.to_string()),
+                        }
+                    };
+                    this.key(&keystroke, true);
+                    this.key(&keystroke, false);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn option_types(&self) -> bool {
+        cfg!(target_os = "macos") && self.keyboard == rdm_core::KeyboardMode::Characters
+    }
+
+    fn send_held_alt(&mut self) {
+        if self.option_types() && self.modifiers.alt && !self.alt_sent {
+            self.session.input(InputEvent::Key {
+                scancode: keymap::LEFT_ALT,
+                pressed: true,
+            });
+            self.alt_sent = true;
+        }
+    }
+
+    fn send_key_action(&self, action: keymap::KeyAction, pressed: bool) {
+        self.session.input(match action {
+            keymap::KeyAction::Scancode(scancode) => InputEvent::Key { scancode, pressed },
+            keymap::KeyAction::Character(ch) => InputEvent::Unicode { ch, pressed },
+        });
     }
 
     fn key(&mut self, keystroke: &Keystroke, pressed: bool) {
@@ -530,23 +608,49 @@ impl SessionView {
             }
             self.platform_sent = Some(scancode);
         }
-        if let Some(scancode) = keymap::scancode(&keystroke.key) {
-            self.session.input(InputEvent::Key { scancode, pressed });
-        } else if let Some(ch) = keystroke.key_char.as_deref().and_then(|s| {
-            let mut chars = s.chars();
-            chars.next().filter(|_| chars.next().is_none())
-        }) {
-            self.session.input(InputEvent::Unicode { ch, pressed });
+        let held = keymap::Held {
+            control: self.modifiers.control,
+            alt: self.modifiers.alt,
+            platform: self.modifiers.platform,
+        };
+        let (keyboard, option_types) = (self.keyboard, self.option_types());
+        let translate = || {
+            keymap::translate(
+                &keystroke.key,
+                keystroke.key_char.as_deref(),
+                held,
+                keyboard,
+                option_types,
+            )
+        };
+        if pressed {
+            let Some(action) = translate() else { return };
+            if matches!(action, keymap::KeyAction::Scancode(_)) {
+                self.send_held_alt();
+            }
+            self.held_keys.insert(keystroke.key.clone(), action);
+            self.send_key_action(action, true);
+        } else if let Some(action) = self.held_keys.remove(&keystroke.key).or_else(translate) {
+            self.send_key_action(action, false);
         }
     }
 
     fn modifiers_changed(&mut self, now: Modifiers) {
         let before = self.modifiers;
+        if self.option_types() && before.alt && !now.alt && std::mem::take(&mut self.alt_sent) {
+            self.session.input(InputEvent::Key {
+                scancode: keymap::LEFT_ALT,
+                pressed: false,
+            });
+        }
         for (was, is, scancode) in [
             (before.shift, now.shift, keymap::LEFT_SHIFT),
             (before.control, now.control, keymap::LEFT_CONTROL),
             (before.alt, now.alt, keymap::LEFT_ALT),
         ] {
+            if scancode == keymap::LEFT_ALT && self.option_types() {
+                continue;
+            }
             if was != is {
                 self.session.input(InputEvent::Key {
                     scancode,

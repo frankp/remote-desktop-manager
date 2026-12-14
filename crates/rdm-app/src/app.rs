@@ -7,11 +7,12 @@ use std::sync::OnceLock;
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem};
+use gpui_kit::component::radio::{Radio, RadioGroup};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Icon, IconName, TitleBar};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use rdm_core::{Connection, Library, TagColor, ThemeChoice, secrets};
+use rdm_core::{Connection, KeyboardMode, Library, TagColor, ThemeChoice, secrets};
 use rdm_session::ConnectParams;
 
 use crate::session_view::{CertificateTrusted, RECONNECT_ATTEMPTS, Reconnect, SessionView, Status};
@@ -224,6 +225,7 @@ struct Editor {
     password: Entity<InputState>,
     resize_with_window: bool,
     share_clipboard: bool,
+    keyboard: KeyboardMode,
     auto_reconnect: bool,
     error: Option<String>,
 }
@@ -888,6 +890,7 @@ impl RdmApp {
         let title: SharedString = connection.name.clone().into();
         let follow_window = connection.resize_with_window;
         let share_clipboard = connection.share_clipboard;
+        let keyboard = connection.keyboard;
         let view = cx.new(|cx| {
             SessionView::new(
                 title,
@@ -895,6 +898,7 @@ impl RdmApp {
                 trusted,
                 follow_window,
                 share_clipboard,
+                keyboard,
                 reconnect,
                 window,
                 cx,
@@ -997,6 +1001,7 @@ impl RdmApp {
             ),
             resize_with_window: c.resize_with_window,
             share_clipboard: c.share_clipboard,
+            keyboard: c.keyboard,
             auto_reconnect: c.auto_reconnect,
             error: None,
         };
@@ -1071,6 +1076,7 @@ impl RdmApp {
         }
         connection.resize_with_window = editor.resize_with_window;
         connection.share_clipboard = editor.share_clipboard;
+        connection.keyboard = editor.keyboard;
         connection.auto_reconnect = editor.auto_reconnect;
         let password = editor.password.read(cx).value().to_string();
         if !password.is_empty() {
@@ -2110,7 +2116,13 @@ impl RdmApp {
                                 "Not shared".into()
                             },
                         ),
-                        div(),
+                        pair(
+                            "Keyboard",
+                            match connection.keyboard {
+                                KeyboardMode::Characters => "Characters".into(),
+                                KeyboardMode::Positions => "Key positions".into(),
+                            },
+                        ),
                     )),
             )
             .child(
@@ -2317,6 +2329,28 @@ impl RdmApp {
                 )
                 .child(div().text_size(px(12.)).text_color(c.mute).line_height(px(17.)).child(
                     "Text you copy on either computer can be pasted on the other. Takes effect the next time you connect.",
+                ))
+                .child(div().mt(px(10.)).child(heading("KEYBOARD", &c)))
+                .child(div().flex_none().child(
+                    RadioGroup::vertical("keyboard-mode")
+                        .child(Radio::new("keyboard-characters").label("Type characters"))
+                        .child(Radio::new("keyboard-positions").label("Match key positions"))
+                        .selected_index(Some(match editor.keyboard {
+                            KeyboardMode::Characters => 0,
+                            KeyboardMode::Positions => 1,
+                        }))
+                        .on_click(cx.listener(|this, index: &usize, _, cx| {
+                            if let Some(editor) = this.editor.as_mut() {
+                                editor.keyboard = if *index == 0 { KeyboardMode::Characters } else { KeyboardMode::Positions };
+                            }
+                            cx.notify();
+                        })),
+                ))
+                .child(div().text_size(px(12.)).text_color(c.mute).line_height(px(17.)).child(
+                    match editor.keyboard {
+                        KeyboardMode::Characters => "What you type arrives as you typed it, whatever keyboard layout either computer uses. Shortcuts, arrows and function keys still go by key position. Takes effect the next time you connect.",
+                        KeyboardMode::Positions => "Each key is sent by where it sits on the keyboard, and the remote computer's layout decides what it types. Use this for virtual machine consoles and games, with the remote layout set to match this keyboard. Takes effect the next time you connect.",
+                    },
                 )),
             Section::Connection => body
                 .child(heading("SESSION", &c))
