@@ -1,10 +1,15 @@
-# Builds and tests on macOS and Linux for every push and pull request.
+# Builds and tests on macOS and Linux for pushes to main and for pull requests.
 name: CI
 
 on:
   push:
-    branches: ["**"]
+    branches: [main]
   pull_request:
+
+# A newer push to the same branch or pull request replaces a run still going.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
