@@ -92,6 +92,20 @@ RD Gateway, clipboard files, folder-as-drive redirection, audio playback, `.rdp`
 ### 5. Ship (2–3 weeks)
 CI build matrix, code signing and notarisation, installers, auto-update, crash logs.
 
+### Menus and Settings: ideas not built yet
+Menu items:
+- **File**: Open Recent (the last few connections), Export as .rdp File…, Duplicate Connection, Edit Connection… (⌘E), Delete Connection.
+- **Session** (a new menu, enabled while a session tab is in front): Reconnect, Send Ctrl+Alt+Del, Send other special keys (Windows key, Alt+Tab, Print Screen), Take Screenshot, Share Clipboard on/off for this session.
+- **View**: Show/Hide Sidebar, Show/Hide Details Panel, Favourites Only, Collapse/Expand All Groups.
+- **Window**: Next/Previous Tab (Ctrl+Tab, Ctrl+Shift+Tab), a list of open sessions to jump to, Merge All Windows once sessions can be torn off.
+- **Help**: Release Notes, Report a Problem (opens a GitHub issue with the version filled in), Show Log Folder.
+
+Settings:
+- **Library**: show where the library is kept, with Reveal in Finder / Open Folder; re-read it when the window comes to the front, so another running copy's changes show up without a restart.
+- **New connections**: defaults for resolution, clipboard sharing, auto-reconnect and keyboard layout (today they come from group settings or the built-in defaults).
+- **Sessions**: ask before quitting or closing the window while sessions are open; what to do when a session disconnects (keep the tab, close it, reconnect); reopen the sessions that were open at the last quit.
+- **Appearance**: interface density or text size.
+
 ### Later
 Multi-monitor, session thumbnails/tiling, microphone and smart cards, VNC and SSH, shared team libraries.
 
