@@ -162,7 +162,18 @@ pub fn load_fonts(cx: &mut App) {
         tracing::warn!(
             "bundled fonts could not be loaded, falling back to system fonts: {error:#}"
         );
+        return;
     }
+    // Use them from the first frame. The component library's defaults are system fonts
+    // (DejaVu on Linux), and a system with none of them installed would stop the app.
+    Theme::update(cx, use_bundled_fonts);
+}
+
+/// Points the component library at the bundled fonts. `Theme::update` passes them on to
+/// the base layer that text views read.
+fn use_bundled_fonts(theme: &mut Theme) {
+    theme.font_family = SANS.into();
+    theme.mono_font_family = MONO.into();
 }
 
 /// Switches mode, then lays the app's palette over the component library's defaults so
@@ -175,8 +186,7 @@ pub fn apply(choice: ThemeChoice, window: &mut Window, cx: &mut App) {
     }
     let c = colors(cx);
     Theme::update(cx, |theme| {
-        theme.font_family = SANS.into();
-        theme.mono_font_family = MONO.into();
+        use_bundled_fonts(theme);
         theme.font_size = px(13.);
         theme.radius = px(6.);
         theme.background = c.bg;

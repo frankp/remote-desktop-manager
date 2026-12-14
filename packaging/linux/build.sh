@@ -42,6 +42,9 @@ linked=$(ldd "$BIN" | awk '/=> \//{print $3}' | while read -r lib; do
   dpkg -S "$(readlink -f "$lib")" 2>/dev/null || dpkg -S "$lib" 2>/dev/null || true
 done | cut -d: -f1 | sort -u)
 loaded="libvulkan1 libwayland-client0 libwayland-cursor0 libxkbcommon0 libxkbcommon-x11-0 libx11-xcb1 libxcb1"
+# The component library stops at start-up on a system that has fonts but none it knows
+# (it probes for DejaVu, Noto and the like); the app's own text uses its bundled fonts.
+loaded="$loaded fonts-dejavu-core"
 depends=$(printf '%s\n' $linked $loaded | grep -v '^libc6$' | sort -u | paste -sd, - | sed 's/,/, /g')
 mkdir -p "$DEB_ROOT/DEBIAN"
 cat > "$DEB_ROOT/DEBIAN/control" <<CONTROL
