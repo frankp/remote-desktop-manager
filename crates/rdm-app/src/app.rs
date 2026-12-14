@@ -13,8 +13,8 @@ use gpui_kit::component::{Icon, IconName, TitleBar};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use rdm_core::{
-    Connection, GroupSettings, KeyboardMode, Library, Resolution, Setting, TagColor, ThemeChoice,
-    group_password_key, secrets,
+    Connection, GroupSettings, KeyboardMode, Library, Resolution, Setting, Store, TagColor,
+    ThemeChoice, group_password_key, secrets,
 };
 use rdm_session::ConnectParams;
 
@@ -312,11 +312,10 @@ enum Kind {
 
 pub struct RdmApp {
     library: Library,
-    library_path: PathBuf,
+    /// The database; `None` when it could not be opened, and then nothing is saved.
+    store: Option<Store>,
     /// Shown instead of silently losing data when loading or saving fails.
     notice: Option<String>,
-    /// True when the file on disk could not be read; it is then never overwritten.
-    load_failed: bool,
     selected: Option<String>,
     tabs: Vec<Tab>,
     /// The session tab in front; `None` shows the connection library.
@@ -491,15 +490,15 @@ fn card(id: &'static str, width: f32, c: &Colors) -> Stateful<Div> {
 
 impl RdmApp {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let library_path = Library::default_path();
-        let (library, notice) = match Library::load(&library_path) {
-            Ok(library) => (library, None),
+        let (store, library, notice) = match Store::open(&Store::default_path()) {
+            Ok((store, library)) => (Some(store), library, None),
             Err(error) => (
+                None,
                 Library::default(),
                 Some(format!("Your connections could not be loaded: {error:#}")),
             ),
         };
-        let load_failed = notice.is_some();
+        let load_failed = store.is_none();
         let filter = input(window, cx, "", "Filter connections", false);
         cx.subscribe_in(&filter, window, |_, _, event: &InputEvent, _, cx| {
             if matches!(event, InputEvent::Change) {
@@ -509,9 +508,8 @@ impl RdmApp {
         .detach();
         let mut this = Self {
             library,
-            library_path,
+            store,
             notice,
-            load_failed,
             selected: None,
             tabs: Vec::new(),
             active_tab: None,
@@ -660,12 +658,12 @@ impl RdmApp {
         }
     }
 
-    /// Saves the library unless the file on disk failed to load (so it is never overwritten blindly).
+    /// Saves what changed, unless the database failed to open (so it is never overwritten blindly).
     fn save(&mut self) {
-        if self.load_failed {
+        let Some(store) = self.store.as_mut() else {
             return;
-        }
-        if let Err(error) = self.library.save(&self.library_path) {
+        };
+        if let Err(error) = store.save(&self.library) {
             self.notice = Some(format!("Could not save your connections: {error:#}"));
         }
     }
