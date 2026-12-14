@@ -1,10 +1,12 @@
-# Builds and tests on macOS and Linux for pushes to main and for pull requests.
+# Builds and tests on macOS and Linux for pull requests into main. main is protected:
+# changes reach it only by merging a pull request whose checks passed.
 name: CI
 
 on:
-  push:
-    branches: [main]
   pull_request:
+    branches: [main]
+  # Run it by hand from the Actions tab.
+  workflow_dispatch:
 
 # A newer push to the same branch or pull request replaces a run still going.
 concurrency:
