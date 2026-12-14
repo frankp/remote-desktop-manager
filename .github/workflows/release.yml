@@ -57,10 +57,24 @@ jobs:
         with:
           targets: aarch64-apple-darwin
       - uses: Swatinem/rust-cache@v2
+      - name: Load the signing certificate
+        env:
+          MACOS_CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE }}
+          MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+        run: |
+          # Every release is signed with the same certificate, so the keychain access
+          # users allowed carries over to updates. Refuse to release without it.
+          if [ -z "$MACOS_CERTIFICATE" ]; then
+            echo "::error::the MACOS_CERTIFICATE secret is not set (see RELEASING.md)"
+            exit 1
+          fi
+          identity=$(packaging/macos/signing-keychain.sh "$RUNNER_TEMP/signing.keychain-db")
+          echo "MACOS_SIGNING_IDENTITY=$identity" >> "$GITHUB_ENV"
       - name: Build the app and disk image
         run: packaging/macos/build.sh
-        env:
-          MACOS_SIGNING_IDENTITY: ${{ secrets.MACOS_SIGNING_IDENTITY }}
+      - name: Remove the signing keychain
+        if: always()
+        run: security delete-keychain "$RUNNER_TEMP/signing.keychain-db" || true
       - uses: actions/upload-artifact@v7
         with:
           name: macos

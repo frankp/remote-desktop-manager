@@ -18,6 +18,14 @@ is pushed, and published as a GitHub Release with:
    with the contents of the update-signing secret key, `~/.config/rdm-release/update.key`.
    Keep a copy of that file somewhere safe: installed copies only accept updates signed
    with it. Its public half is `packaging/update.pub`, built into the app.
+3. Add the secrets for the macOS code-signing certificate, a self-signed one in
+   `~/.config/rdm-release/` (made with `openssl`, valid until 2036):
+   - `MACOS_CERTIFICATE`: `base64 -i ~/.config/rdm-release/macos-signing.p12`
+   - `MACOS_CERTIFICATE_PASSWORD`: the contents of `macos-signing.password`
+
+   Keep copies of both files. Every release must be signed with this certificate: macOS
+   remembers a user's "Always Allow" for keychain access by certificate and bundle ID, so a
+   new certificate, or a new bundle ID, makes it ask again for every saved password.
 
 ## How changes reach main
 
@@ -60,8 +68,10 @@ links to the release page instead. Builds made outside the release workflow do n
 
 ## Not yet
 
-- Developer ID signing and notarisation for macOS: until then, the first launch of a
-  downloaded copy needs right-click → Open (updates installed by the app are not affected).
-  `MACOS_SIGNING_IDENTITY` already switches the build script to a real certificate.
+- Developer ID signing and notarisation for macOS: the self-signed certificate keeps
+  keychain access across updates, but macOS still treats the app as from an unidentified
+  developer, so the first launch of a downloaded copy needs right-click → Open (updates
+  installed by the app are not affected). Switching certificates resets keychain access
+  once.
 - Windows installer.
 - The app's final name and bundle identifier (`packaging/app.env`).

@@ -1,9 +1,10 @@
 #!/bin/bash
 # Builds the macOS app bundle, its update archive and the disk image into dist/.
 #   packaging/macos/build.sh
-# Apple Silicon only: Intel Macs are not supported. Signed ad hoc unless
-# MACOS_SIGNING_IDENTITY names a Developer ID certificate in the keychain (notarisation is
-# not set up yet).
+# Apple Silicon only: Intel Macs are not supported. Signed with MACOS_SIGNING_IDENTITY, a
+# certificate in the keychain (releases use the self-signed one; see RELEASING.md), or ad hoc
+# without it. Every release must use the same certificate: macOS remembers the keychain
+# access a user allowed by the certificate and bundle ID, so a new one asks again.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 source packaging/app.env
@@ -51,7 +52,8 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 PLIST
 
 if [ -n "${MACOS_SIGNING_IDENTITY:-}" ]; then
-  codesign --force --options runtime --timestamp --sign "$MACOS_SIGNING_IDENTITY" "$APP"
+  # A Developer ID with notarisation will also need --options runtime --timestamp.
+  codesign --force --sign "$MACOS_SIGNING_IDENTITY" "$APP"
 else
   # Apple Silicon runs no unsigned code; an ad hoc signature is enough to launch.
   codesign --force --sign - "$APP"
