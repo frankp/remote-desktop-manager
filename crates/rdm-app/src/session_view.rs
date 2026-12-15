@@ -10,8 +10,8 @@ use gpui_kit::component::{ActiveTheme as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use rdm_session::{
-    CertificateInfo, InputEvent, MouseButton as RemoteButton, SessionCommand, SessionEvent,
-    SessionHandle,
+    CertificateInfo, InputEvent, MouseButton as RemoteButton, PointerImage, SessionCommand,
+    SessionEvent, SessionHandle,
 };
 
 use crate::cursor;
@@ -73,6 +73,20 @@ fn reconnect_delay(attempt: u32) -> Duration {
     })
 }
 
+/// Where the pointer seen over the session comes from.
+enum Pointer {
+    /// The remote draws it into the picture.
+    InPicture,
+    /// This computer's own pointer shows.
+    Local,
+    /// Drawn here, where the mouse is: the image, its size and its hot spot in remote pixels.
+    Remote {
+        image: Arc<RenderImage>,
+        size: (f32, f32),
+        hot: (f32, f32),
+    },
+}
+
 pub struct SessionView {
     pub title: SharedString,
     pub status: Status,
@@ -91,6 +105,11 @@ pub struct SessionView {
     /// sent in its place, if any.
     platform_sent: Option<u16>,
     keyboard: rdm_core::KeyboardMode,
+    /// The remote is an Omarchy desktop, where everything is done with Super: Cmd (or the
+    /// Windows key) is Super there, in clicks and scrolling too.
+    super_key: bool,
+    pointer: Pointer,
+    mouse: Point<Pixels>,
     /// The server needed older TLS ciphers; the toolbar says so.
     pub older_tls: bool,
     /// What each held key was sent as, so its release matches whatever modifiers do meanwhile.
@@ -149,6 +168,7 @@ impl SessionView {
         resolution: rdm_core::Resolution,
         share_clipboard: bool,
         keyboard: rdm_core::KeyboardMode,
+        super_key: bool,
         reconnect: Option<Reconnect>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -204,6 +224,9 @@ impl SessionView {
             modifiers: Modifiers::default(),
             platform_sent: None,
             keyboard,
+            super_key,
+            pointer: Pointer::InPicture,
+            mouse: Point::default(),
             older_tls: false,
             held_keys: Default::default(),
             alt_sent: false,
@@ -381,6 +404,7 @@ impl SessionView {
                     self.status = Status::Ended(error);
                 }
             }
+            SessionEvent::RemotePointer(image) => self.set_pointer(image),
             SessionEvent::RemoteClipboard { text } => {
                 if test_clipboard().is_some() {
                     tracing::info!(
@@ -396,12 +420,31 @@ impl SessionView {
         cx.notify();
     }
 
+    fn set_pointer(&mut self, image: Option<PointerImage>) {
+        let new = image.and_then(|p| {
+            let pixels = image::RgbaImage::from_raw(p.width, p.height, p.data)?;
+            Some(Pointer::Remote {
+                // BGRA, as GPUI expects despite the buffer's type.
+                image: Arc::new(RenderImage::new(smallvec::smallvec![image::Frame::new(
+                    pixels
+                )])),
+                size: (p.width as f32, p.height as f32),
+                hot: (p.hot_x as f32, p.hot_y as f32),
+            })
+        });
+        let old = std::mem::replace(&mut self.pointer, new.unwrap_or(Pointer::Local));
+        if let Pointer::Remote { image, .. } = old {
+            self.stale.push(image);
+        }
+    }
+
     /// Hides the system pointer while it is over a working session, where the remote pointer
     /// shows instead; shows it again over prompts and messages, and everywhere else.
     fn update_cursor(&mut self) {
         let hide = self.hovered
             && matches!(self.status, Status::Connected)
             && self.certificate.is_none()
+            && !matches!(self.pointer, Pointer::Local)
             && self.tiles.is_complete();
         if hide != self.cursor_hidden {
             cursor::set_hidden(hide);
@@ -503,6 +546,7 @@ impl SessionView {
         if pressed {
             // Option+click is Alt+click.
             self.send_held_alt();
+            self.send_held_super();
         }
         self.session
             .input(InputEvent::MouseButton { button, pressed });
@@ -635,6 +679,34 @@ impl SessionView {
         }
     }
 
+    /// Presses the key that stands for Cmd (or the Windows key) if it is held but has not
+    /// been sent yet.
+    fn send_held_platform(&mut self) {
+        if !self.modifiers.platform || self.platform_sent.is_some() {
+            return;
+        }
+        let scancode = if self.super_key {
+            keymap::LEFT_META
+        } else {
+            keymap::platform_combo_scancode()
+        };
+        // Already held for real: nothing to press, and nothing to release later.
+        if !(scancode == keymap::LEFT_CONTROL && self.modifiers.control) {
+            self.session.input(InputEvent::Key {
+                scancode,
+                pressed: true,
+            });
+        }
+        self.platform_sent = Some(scancode);
+    }
+
+    /// Super with a click or the wheel moves windows and switches workspaces on Omarchy.
+    fn send_held_super(&mut self) {
+        if self.super_key {
+            self.send_held_platform();
+        }
+    }
+
     fn send_key_action(&self, action: keymap::KeyAction, pressed: bool) {
         self.session.input(match action {
             keymap::KeyAction::Scancode(scancode) => InputEvent::Key { scancode, pressed },
@@ -643,16 +715,8 @@ impl SessionView {
     }
 
     fn key(&mut self, keystroke: &Keystroke, pressed: bool) {
-        if pressed && self.modifiers.platform && self.platform_sent.is_none() {
-            let scancode = keymap::platform_combo_scancode();
-            // Already held for real: nothing to press, and nothing to release later.
-            if !(scancode == keymap::LEFT_CONTROL && self.modifiers.control) {
-                self.session.input(InputEvent::Key {
-                    scancode,
-                    pressed: true,
-                });
-            }
-            self.platform_sent = Some(scancode);
+        if pressed {
+            self.send_held_platform();
         }
         let held = keymap::Held {
             control: self.modifiers.control,
@@ -674,8 +738,14 @@ impl SessionView {
             if matches!(action, keymap::KeyAction::Scancode(_)) {
                 self.send_held_alt();
             }
-            self.held_keys.insert(keystroke.key.clone(), action);
             self.send_key_action(action, true);
+            if self.super_key && self.modifiers.platform {
+                // macOS does not report keys let go while Cmd is held, and the remote would
+                // repeat a key it thinks is still down, so a shortcut is a quick tap.
+                self.send_key_action(action, false);
+            } else {
+                self.held_keys.insert(keystroke.key.clone(), action);
+            }
         } else if let Some(action) = self.held_keys.remove(&keystroke.key).or_else(translate) {
             self.send_key_action(action, false);
         }
@@ -806,6 +876,13 @@ impl Render for SessionView {
         // one point, so a standard-size desktop fills the window on a HiDPI screen.
         let sharp = self.resolution == rdm_core::Resolution::Sharp;
 
+        let pointer = match &self.pointer {
+            Pointer::Remote { image, size, hot } if self.cursor_hidden => {
+                Some((image.clone(), *size, *hot, self.mouse))
+            }
+            _ => None,
+        };
+
         let message = match &self.status {
             Status::Connecting => Some("Connecting…".to_owned()),
             Status::Connected if !has_picture => Some("Waiting for the first frame…".to_owned()),
@@ -840,9 +917,13 @@ impl Render for SessionView {
                 this.update_cursor();
                 cx.notify();
             }))
-            .on_mouse_move(
-                cx.listener(|this, event: &MouseMoveEvent, _, _| this.mouse_move(event.position)),
-            )
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+                this.mouse = event.position;
+                this.mouse_move(event.position);
+                if matches!(this.pointer, Pointer::Remote { .. }) {
+                    cx.notify();
+                }
+            }))
             .on_any_mouse_down(cx.listener(|this, event: &MouseDownEvent, window, cx| {
                 window.focus(&this.focus, cx);
                 this.mouse_button(event.button, event.position, true);
@@ -872,6 +953,7 @@ impl Render for SessionView {
                         (f32::from(pixels.x) * 3., f32::from(pixels.y) * 3.)
                     }
                 };
+                this.send_held_super();
                 if dy != 0. {
                     this.session.input(InputEvent::Wheel {
                         vertical: true,
@@ -936,6 +1018,23 @@ impl Render for SessionView {
                             let _ = window.paint_image(
                                 target,
                                 whole,
+                                Corners::default(),
+                                image,
+                                0,
+                                false,
+                            );
+                        }
+                        if let Some((image, (width, height), (hot_x, hot_y), mouse)) = pointer {
+                            let bounds = Bounds {
+                                origin: point(
+                                    px(snap(f32::from(mouse.x) - hot_x * scale)),
+                                    px(snap(f32::from(mouse.y) - hot_y * scale)),
+                                ),
+                                size: size(px(width * scale), px(height * scale)),
+                            };
+                            let _ = window.paint_image(
+                                bounds,
+                                bounds,
                                 Corners::default(),
                                 image,
                                 0,

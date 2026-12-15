@@ -14,10 +14,10 @@ use rusqlite::{Connection as Db, OptionalExtension as _, Transaction, params};
 
 use crate::{Connection, GroupSettings, Library, Resolution, Setting, TagColor};
 #[cfg(test)]
-use crate::{KeyboardMode, ThemeChoice};
+use crate::{GliffScreen, KeyboardMode, Protocol, ThemeChoice};
 
 /// Bumped with each change to the tables; `migrate` brings older databases up to date.
-const SCHEMA_VERSION: i32 = 1;
+const SCHEMA_VERSION: i32 = 2;
 
 const SCHEMA: &str = "
 CREATE TABLE settings (
@@ -66,6 +66,13 @@ CREATE TABLE trusted_certificates (
     endpoint    TEXT PRIMARY KEY,
     fingerprint TEXT NOT NULL
 );
+";
+
+/// Version 2: Gliff connections beside RDP ones.
+const ADD_GLIFF: &str = "
+ALTER TABLE connections ADD COLUMN protocol     TEXT NOT NULL DEFAULT 'rdp';
+ALTER TABLE connections ADD COLUMN gliff_screen TEXT NOT NULL DEFAULT 'mirror';
+ALTER TABLE connections ADD COLUMN full_colour  INTEGER NOT NULL DEFAULT 0;
 ";
 
 /// An open library database.
@@ -152,7 +159,7 @@ impl Store {
         let mut statement = db.prepare(
             "SELECT id, name, host, port, username, domain, group_name, resize_with_window,
                     resolution, width, height, share_clipboard, auto_reconnect, last_connected,
-                    favorite, keyboard, inherit
+                    favorite, keyboard, inherit, protocol, gliff_screen, full_colour
              FROM connections ORDER BY rowid",
         )?;
         let mut rows = statement.query([])?;
@@ -178,6 +185,9 @@ impl Store {
                     .filter(|s| !s.is_empty())
                     .map(from_text::<Setting>)
                     .collect::<Result<_>>()?,
+                protocol: from_text(&row.get::<_, String>(17)?)?,
+                gliff_screen: from_text(&row.get::<_, String>(18)?)?,
+                full_colour: row.get(19)?,
             });
         }
 
@@ -320,6 +330,9 @@ fn migrate(db: &mut Db) -> Result<()> {
     if version < 1 {
         tx.execute_batch(SCHEMA)?;
     }
+    if version < 2 {
+        tx.execute_batch(ADD_GLIFF)?;
+    }
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     tx.commit()?;
     Ok(())
@@ -368,7 +381,8 @@ fn write_connection(tx: &Transaction, c: &Connection) -> Result<()> {
         "UPDATE connections SET name = ?2, host = ?3, port = ?4, username = ?5, domain = ?6,
             group_name = ?7, resize_with_window = ?8, resolution = ?9, width = ?10,
             height = ?11, share_clipboard = ?12, auto_reconnect = ?13, last_connected = ?14,
-            favorite = ?15, keyboard = ?16, inherit = ?17
+            favorite = ?15, keyboard = ?16, inherit = ?17, protocol = ?18,
+            gliff_screen = ?19, full_colour = ?20
          WHERE id = ?1",
         params![
             c.id,
@@ -388,14 +402,18 @@ fn write_connection(tx: &Transaction, c: &Connection) -> Result<()> {
             c.favorite,
             to_text(c.keyboard),
             inherit.join(","),
+            to_text(c.protocol),
+            to_text(c.gliff_screen),
+            c.full_colour,
         ],
     )?;
     if changed == 0 {
         tx.execute(
             "INSERT INTO connections (id, name, host, port, username, domain, group_name,
                 resize_with_window, resolution, width, height, share_clipboard, auto_reconnect,
-                last_connected, favorite, keyboard, inherit)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+                last_connected, favorite, keyboard, inherit, protocol, gliff_screen, full_colour)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
+                ?18, ?19, ?20)",
             params![
                 c.id,
                 c.name,
@@ -414,6 +432,9 @@ fn write_connection(tx: &Transaction, c: &Connection) -> Result<()> {
                 c.favorite,
                 to_text(c.keyboard),
                 inherit.join(","),
+                to_text(c.protocol),
+                to_text(c.gliff_screen),
+                c.full_colour,
             ],
         )?;
     }
@@ -494,7 +515,11 @@ mod tests {
         sql.last_connected = Some(1_765_000_000);
         sql.inherit = [Setting::Display, Setting::Clipboard].into();
         library.upsert(sql);
-        library.upsert(Connection::new("laptop", "10.0.0.5"));
+        let mut laptop = Connection::new("laptop", "10.0.0.5");
+        laptop.protocol = Protocol::Gliff;
+        laptop.gliff_screen = GliffScreen::Private;
+        laptop.full_colour = true;
+        library.upsert(laptop);
         library.groups.insert(
             "Production".into(),
             GroupSettings {
@@ -522,6 +547,25 @@ mod tests {
         drop(store);
         let (_, loaded) = Store::open(&path).unwrap();
         assert_eq!(loaded, library);
+    }
+
+    #[test]
+    fn a_version_1_database_keeps_its_connections_as_rdp() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("library.db");
+        let db = Db::open(&path).unwrap();
+        db.execute_batch(SCHEMA).unwrap();
+        db.execute_batch(
+            "INSERT INTO connections VALUES ('1', 'old', 'old.example', 3389, 'me', NULL, '', 1,
+                'standard', NULL, NULL, 1, 1, NULL, 0, 'characters', '');
+             PRAGMA user_version = 1;",
+        )
+        .unwrap();
+        drop(db);
+        let (_, library) = Store::open(&path).unwrap();
+        assert_eq!(library.connections[0].name, "old");
+        assert_eq!(library.connections[0].protocol, Protocol::Rdp);
+        assert_eq!(library.connections[0].gliff_screen, GliffScreen::Mirror);
     }
 
     #[test]

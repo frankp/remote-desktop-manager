@@ -32,6 +32,9 @@ fn main() -> anyhow::Result<()> {
     let started = Instant::now();
     let session = rdm_gliff::connect(GliffParams {
         target: names[0].clone(),
+        username: None,
+        port: None,
+        clipboard: false,
         screen: if private {
             Screen::Private
         } else {

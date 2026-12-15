@@ -6881,6 +6881,7 @@ dependencies = [
  "minisign-verify",
  "objc2-app-kit 0.3.2",
  "rdm-core",
+ "rdm-gliff",
  "rdm-rdp",
  "rdm-session",
  "reqwest",
@@ -6911,6 +6912,7 @@ name = "rdm-gliff"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "bytes",
  "flume 0.11.1",
  "gliff-proto",
  "gliff-sw",
