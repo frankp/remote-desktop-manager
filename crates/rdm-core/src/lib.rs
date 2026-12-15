@@ -50,6 +50,52 @@ pub struct Connection {
     /// Settings taken from the group instead of the values above. Ignored when ungrouped.
     #[serde(default)]
     pub inherit: BTreeSet<Setting>,
+    #[serde(default)]
+    pub protocol: Protocol,
+    /// Gliff only: which screen of the remote computer to show.
+    #[serde(default)]
+    pub gliff_screen: GliffScreen,
+    /// Gliff only: send colour at full resolution, for sharper coloured text.
+    #[serde(default)]
+    pub full_colour: bool,
+}
+
+/// How to talk to the remote computer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Protocol {
+    #[default]
+    Rdp,
+    /// Omarchy's remote desktop, over SSH.
+    Gliff,
+}
+
+impl Protocol {
+    pub fn label(self) -> &'static str {
+        match self {
+            Protocol::Rdp => "RDP",
+            Protocol::Gliff => "Gliff",
+        }
+    }
+
+    /// The port used when none is given. Gliff runs over SSH.
+    pub fn default_port(self) -> u16 {
+        match self {
+            Protocol::Rdp => 3389,
+            Protocol::Gliff => 22,
+        }
+    }
+}
+
+/// Which screen a Gliff session shows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GliffScreen {
+    /// The remote computer's own monitor, at its own size.
+    #[default]
+    Mirror,
+    /// An extra screen that lasts as long as the session and can follow the window's size.
+    Private,
 }
 
 /// A setting a connection can take from its group.
@@ -212,11 +258,18 @@ impl Connection {
             favorite: false,
             keyboard: KeyboardMode::Characters,
             inherit: Setting::ALL.into_iter().collect(),
+            protocol: Protocol::Rdp,
+            gliff_screen: GliffScreen::Mirror,
+            full_colour: false,
         }
     }
 
-    /// `host:port`, the key used for trusted certificates.
+    /// `host:port`, the key used for trusted certificates. Gliff leaves out SSH's usual
+    /// port, as the host may be an alias whose port is set in the SSH config.
     pub fn endpoint(&self) -> String {
+        if self.protocol == Protocol::Gliff && self.port == Protocol::Gliff.default_port() {
+            return self.host.clone();
+        }
         format!("{}:{}", self.host, self.port)
     }
 
@@ -230,9 +283,11 @@ impl Connection {
         (self.domain, self.username) = split_account(account);
     }
 
-    /// Whether this connection takes the setting from its group.
+    /// Whether this connection takes the setting from its group. A group's account is for
+    /// Windows sign-in, so Gliff, which signs in with SSH keys, never uses it.
     pub fn inherits(&self, setting: Setting) -> bool {
-        !self.group.is_empty() && self.inherit.contains(&setting)
+        let applies = !(self.protocol == Protocol::Gliff && setting == Setting::Account);
+        applies && !self.group.is_empty() && self.inherit.contains(&setting)
     }
 
     /// The settings whose values are the app's defaults, which is what an ungrouped
@@ -432,6 +487,9 @@ impl Library {
             .cloned()
             .unwrap_or_default();
         for setting in &connection.inherit {
+            if !connection.inherits(*setting) {
+                continue;
+            }
             match setting {
                 Setting::Account => {
                     resolved.username = group.username.clone();
@@ -594,6 +652,29 @@ mod tests {
             library.upsert(c);
         }
         library
+    }
+
+    #[test]
+    fn gliff_connections_keep_their_own_account_and_hide_the_usual_port() {
+        let mut library = Library::default();
+        library.groups.insert(
+            "Production".into(),
+            GroupSettings {
+                username: "Administrator".into(),
+                share_clipboard: false,
+                ..GroupSettings::default()
+            },
+        );
+        let mut connection = Connection::new("archer", "archer");
+        connection.protocol = Protocol::Gliff;
+        connection.port = 22;
+        connection.group = "Production".into();
+        let resolved = library.resolved(&connection);
+        assert_eq!(resolved.username, "");
+        assert!(!resolved.share_clipboard);
+        assert_eq!(connection.endpoint(), "archer");
+        connection.port = 2222;
+        assert_eq!(connection.endpoint(), "archer:2222");
     }
 
     #[test]

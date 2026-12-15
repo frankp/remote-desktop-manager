@@ -1,0 +1,20 @@
+[package]
+name = "rdm-gliff"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+rdm-session = { path = "../rdm-session" }
+# Upstream Gliff (MIT), pinned to one commit; bump the rev deliberately.
+gliff-proto = { git = "https://github.com/omacom/gliff", rev = "fc8cb3bf7e940ac8820ca16efb3735c150283061" }
+gliff-transport = { git = "https://github.com/omacom/gliff", rev = "fc8cb3bf7e940ac8820ca16efb3735c150283061" }
+gliff-sw = { git = "https://github.com/omacom/gliff", rev = "fc8cb3bf7e940ac8820ca16efb3735c150283061" }
+tokio = { workspace = true, features = ["process"] }
+anyhow = { workspace = true }
+tracing = { workspace = true }
+flume = "0.11"
+bytes = "1"
+
+[dev-dependencies]
+image = { version = "0.25", default-features = false, features = ["png"] }
+tracing-subscriber = { workspace = true }

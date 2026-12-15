@@ -13,9 +13,10 @@ use gpui_kit::component::{Icon, IconName, TitleBar};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use rdm_core::{
-    Connection, GroupSettings, KeyboardMode, Library, Resolution, Setting, Store, TagColor,
-    ThemeChoice, group_password_key, secrets,
+    Connection, GliffScreen, GroupSettings, KeyboardMode, Library, Protocol, Resolution, Setting,
+    Store, TagColor, ThemeChoice, group_password_key, secrets,
 };
+use rdm_gliff::{GliffParams, Screen};
 use rdm_session::ConnectParams;
 
 use crate::menus::{self, APP_NAME};
@@ -277,6 +278,9 @@ struct Editor {
     share_clipboard: bool,
     keyboard: KeyboardMode,
     auto_reconnect: bool,
+    protocol: Protocol,
+    gliff_screen: GliffScreen,
+    full_colour: bool,
     /// Settings the connection takes from its group.
     inherit: std::collections::BTreeSet<Setting>,
     /// Set when the dialog edits a group's settings rather than a connection: the group's
@@ -1052,6 +1056,11 @@ impl RdmApp {
         let Some(connection) = self.connection(connection_id).cloned() else {
             return;
         };
+        if connection.protocol == Protocol::Gliff {
+            // Signs in with the SSH keys already set up on this computer.
+            self.start_session(&connection, String::new(), window, cx);
+            return;
+        }
         let resolved = self.library.resolved(&connection);
         let saved = match secrets::password(&self.library.password_key(&connection)) {
             Ok(saved) => saved,
@@ -1113,7 +1122,14 @@ impl RdmApp {
     /// Closes the failed tab and asks for credentials again, ignoring any saved password.
     fn sign_in_again(&mut self, connection_id: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.disconnect(connection_id, window, cx);
-        self.ask_sign_in(connection_id, window, cx);
+        if self
+            .connection(connection_id)
+            .is_some_and(|c| c.protocol == Protocol::Gliff)
+        {
+            self.open(connection_id, window, cx);
+        } else {
+            self.ask_sign_in(connection_id, window, cx);
+        }
     }
 
     fn submit_sign_in(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1173,20 +1189,47 @@ impl RdmApp {
             } else {
                 (width, height)
             };
-        let params = ConnectParams {
-            host: connection.host.clone(),
-            port: connection.port,
-            username: connection.username.clone(),
-            password,
-            domain: connection.domain.clone(),
-            width,
-            height,
-            scale_percent,
-            clipboard: connection.share_clipboard,
-        };
-        // Keeps the settings, password included, in memory for as long as the tab is open.
-        let reconnect: Option<Reconnect> = connection.auto_reconnect.then(|| {
-            let params = params.clone();
+        let gliff = connection.protocol == Protocol::Gliff;
+        let mirror = gliff && connection.gliff_screen == GliffScreen::Mirror;
+        // Keeps the settings, password included, in memory for as long as the tab is open
+        // if it may have to reconnect.
+        let connect: Reconnect = if gliff {
+            let params = GliffParams {
+                target: connection.host.clone(),
+                username: Some(connection.username.clone()).filter(|name| !name.is_empty()),
+                port: Some(connection.port)
+                    .filter(|port| *port != connection.protocol.default_port()),
+                screen: if mirror {
+                    Screen::Mirror
+                } else {
+                    Screen::Private
+                },
+                sharp_colour: connection.full_colour,
+                width: width.into(),
+                height: height.into(),
+                scale_percent,
+                clipboard: connection.share_clipboard,
+            };
+            Rc::new(move |width, height, scale_percent| {
+                rdm_gliff::connect(GliffParams {
+                    width: width.into(),
+                    height: height.into(),
+                    scale_percent,
+                    ..params.clone()
+                })
+            })
+        } else {
+            let params = ConnectParams {
+                host: connection.host.clone(),
+                port: connection.port,
+                username: connection.username.clone(),
+                password,
+                domain: connection.domain.clone(),
+                width,
+                height,
+                scale_percent,
+                clipboard: connection.share_clipboard,
+            };
             Rc::new(move |width, height, scale_percent| {
                 let params = ConnectParams {
                     width,
@@ -1195,17 +1238,23 @@ impl RdmApp {
                     ..params.clone()
                 };
                 rdm_rdp::connect(runtime().handle(), params)
-            }) as Reconnect
-        });
-        let handle = rdm_rdp::connect(runtime().handle(), params);
+            })
+        };
+        let handle = connect(width, height, scale_percent);
+        let reconnect = connection.auto_reconnect.then_some(connect);
         let trusted = self
             .library
             .trusted_certificates
             .get(&connection.endpoint())
             .cloned();
         let title: SharedString = connection.name.clone().into();
-        let follow_window = connection.resize_with_window;
-        let resolution = connection.resolution;
+        // A mirrored monitor has its own size, which is not ours to change.
+        let follow_window = connection.resize_with_window && !mirror;
+        let resolution = if mirror {
+            Resolution::Standard
+        } else {
+            connection.resolution
+        };
         let share_clipboard = connection.share_clipboard;
         let keyboard = connection.keyboard;
         let view = cx.new(|cx| {
@@ -1217,6 +1266,7 @@ impl RdmApp {
                 resolution,
                 share_clipboard,
                 keyboard,
+                gliff,
                 reconnect,
                 window,
                 cx,
@@ -1324,12 +1374,29 @@ impl RdmApp {
             share_clipboard: c.share_clipboard,
             keyboard: c.keyboard,
             auto_reconnect: c.auto_reconnect,
+            protocol: c.protocol,
+            gliff_screen: c.gliff_screen,
+            full_colour: c.full_colour,
             inherit: own.inherit.clone(),
             group_target: None,
             color: None,
             error: None,
         };
         self.open_editor(editor, window, cx);
+    }
+
+    /// Switches the protocol in the dialog, and the port with it unless it was changed.
+    fn choose_protocol(&mut self, protocol: Protocol, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(editor) = self.editor.as_mut() else {
+            return;
+        };
+        let before = std::mem::replace(&mut editor.protocol, protocol);
+        if editor.port.read(cx).value().trim() == before.default_port().to_string() {
+            editor.port.update(cx, |state, cx| {
+                state.set_value(protocol.default_port().to_string(), window, cx)
+            });
+        }
+        cx.notify();
     }
 
     /// Opens the settings dialog for a group.
@@ -1371,6 +1438,9 @@ impl RdmApp {
             share_clipboard: settings.share_clipboard,
             keyboard: settings.keyboard,
             auto_reconnect: settings.auto_reconnect,
+            protocol: Protocol::Rdp,
+            gliff_screen: GliffScreen::Mirror,
+            full_colour: false,
             inherit: Default::default(),
             group_target: Some(group.to_owned()),
             color: self.library.group_colors.get(group).copied(),
@@ -1426,7 +1496,7 @@ impl RdmApp {
         let host = text(&editor.host, cx);
         let port = text(&editor.port, cx);
         let Ok(port) = (if port.is_empty() {
-            Ok(3389)
+            Ok(editor.protocol.default_port())
         } else {
             port.parse::<u16>()
         }) else {
@@ -1453,11 +1523,18 @@ impl RdmApp {
         connection.name = if name.is_empty() { host.clone() } else { name };
         connection.host = host;
         connection.port = port;
+        connection.protocol = editor.protocol;
+        connection.gliff_screen = editor.gliff_screen;
+        connection.full_colour = editor.full_colour;
         connection.group = text(&editor.group, cx);
         let grouped = !connection.group.is_empty();
         // Settings taken from the group keep the connection's own values for later.
         let own = |setting: Setting| !grouped || !editor.inherit.contains(&setting);
-        if own(Setting::Account) {
+        let gliff = connection.protocol == Protocol::Gliff;
+        if gliff {
+            connection.username = text(&editor.user, cx);
+            connection.domain = None;
+        } else if own(Setting::Account) {
             let (user, domain) = (text(&editor.user, cx), text(&editor.domain, cx));
             if domain.is_empty() {
                 // Accepts DOMAIN\user typed into the user name field.
@@ -1486,7 +1563,7 @@ impl RdmApp {
             connection.default_valued()
         };
         let password = editor.password.read(cx).value().to_string();
-        if own(Setting::Account) && !password.is_empty() {
+        if !gliff && own(Setting::Account) && !password.is_empty() {
             if let Err(error) = secrets::set_password(&connection.id, &password) {
                 self.notice = Some(format!("The password could not be saved: {error:#}"));
             }
@@ -1495,9 +1572,11 @@ impl RdmApp {
         // Apply the display choice to a session that is already open.
         if let Some(index) = self.tab_for(&id) {
             let resolved = self.library.resolved(&connection);
-            self.tabs[index].view.update(cx, |view, _| {
-                view.set_display(resolved.resize_with_window, resolved.resolution)
-            });
+            if !gliff || resolved.gliff_screen == GliffScreen::Private {
+                self.tabs[index].view.update(cx, |view, _| {
+                    view.set_display(resolved.resize_with_window, resolved.resolution)
+                });
+            }
         }
         self.library.upsert(connection);
         self.save();
@@ -2054,7 +2133,7 @@ impl RdmApp {
                                 .font_family(MONO)
                                 .text_size(px(10.))
                                 .text_color(c.faint)
-                                .child("RDP"),
+                                .child(connection.protocol.label()),
                         )
                         .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                             if event.click_count() >= 2 {
@@ -2212,6 +2291,9 @@ impl RdmApp {
             .connection(&id)
             .map(|connection| connection.endpoint())
             .unwrap_or_default();
+        let gliff = self
+            .connection(&id)
+            .is_some_and(|connection| connection.protocol == Protocol::Gliff);
         let size = view.remote_size();
         let chip = |text: String| {
             div()
@@ -2272,14 +2354,16 @@ impl RdmApp {
                     )
                 })
                 .child(div().flex_1())
-                .child(button("ctrl-alt-del", "Ctrl+Alt+Del", Kind::Plain, &c).h(px(26.)).on_click(cx.listener(
-                    move |this, _, window, cx| {
-                        if let Some(tab) = this.tabs.get(index) {
-                            tab.view.read(cx).send_ctrl_alt_del();
-                        }
-                        this.restore_focus(window, cx);
-                    },
-                )))
+                .when(!gliff, |el| {
+                    el.child(button("ctrl-alt-del", "Ctrl+Alt+Del", Kind::Plain, &c).h(px(26.)).on_click(cx.listener(
+                        move |this, _, window, cx| {
+                            if let Some(tab) = this.tabs.get(index) {
+                                tab.view.read(cx).send_ctrl_alt_del();
+                            }
+                            this.restore_focus(window, cx);
+                        },
+                    )))
+                })
                 .child(
                     button("full-screen", "Full screen", Kind::Plain, &c)
                         .h(px(26.))
@@ -2311,7 +2395,7 @@ impl RdmApp {
             Status::Ended(reason) => bar
                 .child(div().flex_1().truncate().text_size(px(12.)).text_color(c.danger).child(reason.clone()))
                 .child(
-                    button("sign-in-again", "Sign in again", Kind::Primary, &c)
+                    button("sign-in-again", if gliff { "Connect again" } else { "Sign in again" }, Kind::Primary, &c)
                         .h(px(26.))
                         .on_click(cx.listener(move |this, _, window, cx| this.sign_in_again(&id, window, cx))),
                 )
@@ -2570,6 +2654,8 @@ impl RdmApp {
         // Show the settings in effect, marking those that come from the group.
         let own = connection.clone();
         let connection = &self.library.resolved(connection);
+        let gliff = connection.protocol == Protocol::Gliff;
+        let mirror = gliff && connection.gliff_screen == GliffScreen::Mirror;
         let from_group = |setting: Setting, value: String| {
             if own.inherits(setting) {
                 format!("{value} (group)")
@@ -2662,15 +2748,24 @@ impl RdmApp {
                     .border_t_1()
                     .border_color(c.line)
                     .child(grid(
-                        pair("Protocol", "RDP".into()),
-                        pair("Security", "NLA (CredSSP)".into()),
+                        pair("Protocol", connection.protocol.label().into()),
+                        pair(
+                            "Security",
+                            if gliff {
+                                "SSH".into()
+                            } else {
+                                "NLA (CredSSP)".into()
+                            },
+                        ),
                     ))
                     .child(grid(
                         pair(
                             "User",
                             from_group(
                                 Setting::Account,
-                                if connection.username.is_empty() {
+                                if connection.username.is_empty() && gliff {
+                                    "From SSH settings".into()
+                                } else if connection.username.is_empty() {
                                     "Asked on connect".into()
                                 } else {
                                     connection.account()
@@ -2702,10 +2797,17 @@ impl RdmApp {
                     .child(grid(
                         pair(
                             "Display",
-                            from_group(
-                                Setting::Display,
-                                display_label(connection.resize_with_window, connection.resolution),
-                            ),
+                            if mirror {
+                                "Mirrors its screen".into()
+                            } else {
+                                from_group(
+                                    Setting::Display,
+                                    display_label(
+                                        connection.resize_with_window,
+                                        connection.resolution,
+                                    ),
+                                )
+                            },
                         ),
                         pair(
                             "Last connected",
@@ -2736,34 +2838,36 @@ impl RdmApp {
                         ),
                     )),
             )
-            .child(
-                div()
-                    .pt(px(14.))
-                    .border_t_1()
-                    .border_color(c.line)
-                    .child(
-                        div()
-                            .text_size(px(11.))
-                            .text_color(c.mute)
-                            .child("Certificate"),
-                    )
-                    .child(div().mt(px(2.)).child(if trusted.is_some() {
-                        "Trusted"
-                    } else {
-                        "Not trusted yet"
-                    }))
-                    .when_some(trusted, |el, fingerprint| {
-                        el.child(
+            .when(!gliff, |el| {
+                el.child(
+                    div()
+                        .pt(px(14.))
+                        .border_t_1()
+                        .border_color(c.line)
+                        .child(
                             div()
-                                .mt(px(4.))
-                                .font_family(MONO)
                                 .text_size(px(11.))
-                                .line_height(px(16.))
                                 .text_color(c.mute)
-                                .child(format!("SHA-256 {fingerprint}")),
+                                .child("Certificate"),
                         )
-                    }),
-            )
+                        .child(div().mt(px(2.)).child(if trusted.is_some() {
+                            "Trusted"
+                        } else {
+                            "Not trusted yet"
+                        }))
+                        .when_some(trusted, |el, fingerprint| {
+                            el.child(
+                                div()
+                                    .mt(px(4.))
+                                    .font_family(MONO)
+                                    .text_size(px(11.))
+                                    .line_height(px(16.))
+                                    .text_color(c.mute)
+                                    .child(format!("SHA-256 {fingerprint}")),
+                            )
+                        }),
+                )
+            })
     }
 
     fn render_palette(&self, palette: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2835,6 +2939,8 @@ impl RdmApp {
 
     fn render_editor(&self, editor: &Editor, cx: &mut Context<Self>) -> impl IntoElement {
         let c = theme::colors(cx);
+        let gliff = editor.protocol == Protocol::Gliff;
+        let mirror = gliff && editor.gliff_screen == GliffScreen::Mirror;
         let existing = editor.id.clone();
         let mut nav = div()
             .w(px(170.))
@@ -3006,8 +3112,35 @@ impl RdmApp {
                     Setting::Account,
                     format!("{account}, with the password saved for the group"),
                     cx,
-                );
+                )
+                .filter(|_| !gliff);
+                let protocol = div()
+                    .flex()
+                    .flex_none()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(c.text2)
+                            .child("Protocol"),
+                    )
+                    .child(
+                        RadioGroup::horizontal("protocol")
+                            .child(Radio::new("protocol-rdp").label("RDP (Windows)"))
+                            .child(Radio::new("protocol-gliff").label("Gliff (Omarchy)"))
+                            .selected_index(Some(usize::from(gliff)))
+                            .on_click(cx.listener(|this, index: &usize, window, cx| {
+                                let protocol = if *index == 0 {
+                                    Protocol::Rdp
+                                } else {
+                                    Protocol::Gliff
+                                };
+                                this.choose_protocol(protocol, window, cx);
+                            })),
+                    );
                 body.child(field("Name", &editor.name, &c))
+                    .child(protocol)
                     .child(
                         div()
                             .flex()
@@ -3018,7 +3151,11 @@ impl RdmApp {
                     .child(field("Group", &editor.group, &c))
                     .child(heading("SIGN-IN", &c).mt(px(6.)))
                     .children(toggle)
-                    .when(!inherited(Setting::Account), |el| {
+                    .when(gliff, |el| {
+                        el.child(field("User name", &editor.user, &c))
+                            .child(note("Signs in over SSH with the keys set up on this computer, so no password is needed here. Leave the user name empty to use the one from your SSH settings. The remote computer needs Gliff installed and someone signed in to its desktop."))
+                    })
+                    .when(!gliff && !inherited(Setting::Account), |el| {
                         el.child(
                             div()
                                 .flex()
@@ -3064,7 +3201,45 @@ impl RdmApp {
                         })),
                     );
                 }
-                body.child(heading("RESOLUTION", &c)).children(toggle).when(!inherited(Setting::Display), |el| {
+                let body = body.when(gliff, |el| {
+                    el.child(heading("SCREEN", &c))
+                        .child(
+                            div().flex_none().child(
+                                RadioGroup::vertical("gliff-screen")
+                                    .child(Radio::new("gliff-mirror").label("Mirror its screen"))
+                                    .child(Radio::new("gliff-private").label("Private screen"))
+                                    .selected_index(Some(usize::from(!mirror)))
+                                    .on_click(cx.listener(|this, index: &usize, _, cx| {
+                                        if let Some(editor) = this.editor.as_mut() {
+                                            editor.gliff_screen =
+                                                if *index == 0 { GliffScreen::Mirror } else { GliffScreen::Private };
+                                        }
+                                        cx.notify();
+                                    })),
+                            ),
+                        )
+                        .child(note(if mirror {
+                            "Shows the monitor in use on the remote computer, scaled to fit the window."
+                        } else {
+                            "Adds a screen to the remote desktop for as long as you are connected. It is part of the same desktop: unlocking it unlocks the computer's own monitors too."
+                        }))
+                        .child(
+                            Checkbox::new("full-colour")
+                                .label("Full-resolution colour")
+                                .checked(editor.full_colour)
+                                .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                    if let Some(editor) = this.editor.as_mut() {
+                                        editor.full_colour = *checked;
+                                    }
+                                    cx.notify();
+                                })),
+                        )
+                        .child(note("Sharper coloured text, for more network traffic and more work for both computers. Takes effect the next time you connect."))
+                });
+                if mirror {
+                    body
+                } else {
+                    body.child(heading("RESOLUTION", &c)).children(toggle).when(!inherited(Setting::Display), |el| {
                     el.child(
                         div().flex_none().child(
                             RadioGroup::vertical("resolution")
@@ -3092,6 +3267,8 @@ impl RdmApp {
                     )
                     .when(fixed, |el| el.child(sizes))
                     .child(note(match editor.resolution {
+                        Resolution::Standard if gliff => "The desktop is the size of the window in points, so text and icons appear at their usual size. On a Retina or other HiDPI screen the picture is slightly soft, but there is less to send.",
+                        Resolution::Sharp if gliff => "The desktop has every pixel of a Retina or other HiDPI screen, with text and icons enlarged to match. Sharpest, but there is far more to send.",
                         Resolution::Standard => "The desktop is the size of the window in points, so text and icons appear at their usual size. On a Retina or other HiDPI screen the picture is slightly soft, but the server draws and sends a quarter of the pixels. Best for older Windows versions.",
                         Resolution::Sharp => "The desktop has every pixel of a Retina or other HiDPI screen, and Windows is asked to enlarge text and icons to match. Sharpest, but the server draws and sends far more, and Windows Server 2012 R2 and earlier enlarge only some programs.",
                         Resolution::Fixed { .. } => "The desktop always has this many pixels and is scaled to fit the window.",
@@ -3112,6 +3289,7 @@ impl RdmApp {
                             .child(note("When off, the desktop keeps the size it had when you connected and is scaled to fit the window."))
                     })
                 })
+                }
             }
             Section::Local => {
                 let clipboard = toggle(
@@ -3212,7 +3390,16 @@ impl RdmApp {
                             (None, None) => "New connection".to_owned(),
                         }),
                 )
-                .child(div().flex_1().min_h_0().flex().child(nav).child(body))
+                .child(
+                    div().flex_1().min_h_0().flex().child(nav).child(
+                        div()
+                            .id("editor-body")
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_y_scroll()
+                            .child(body),
+                    ),
+                )
                 .child(
                     div()
                         .flex()
@@ -3958,6 +4145,9 @@ impl RdmApp {
         let c = theme::colors(cx);
         let view = self.tabs[index].view.read(cx);
         let connected = matches!(view.status, Status::Connected);
+        let gliff = self
+            .connection(&self.tabs[index].connection_id)
+            .is_some_and(|connection| connection.protocol == Protocol::Gliff);
         let title = view.title.clone();
         let tag = self.tag_for(&self.tabs[index].connection_id, cx);
         let hint = if cfg!(target_os = "macos") {
@@ -4023,7 +4213,7 @@ impl RdmApp {
                                 })
                                 .child(div().font_weight(FontWeight::MEDIUM).child(title))
                                 .child(div().text_size(px(11.)).text_color(c.faint).child(hint))
-                                .when(connected, |el| {
+                                .when(connected && !gliff, |el| {
                                     el.child(
                                         button("bar-ctrl-alt-del", "Ctrl+Alt+Del", Kind::Plain, &c)
                                             .h(px(26.))

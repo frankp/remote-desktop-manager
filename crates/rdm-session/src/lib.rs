@@ -108,6 +108,17 @@ pub struct CertificateInfo {
     pub der: Vec<u8>,
 }
 
+/// The remote pointer's picture, BGRA8 with straight alpha, row-major, no padding.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PointerImage {
+    pub width: u32,
+    pub height: u32,
+    /// The pixel that points.
+    pub hot_x: i32,
+    pub hot_y: i32,
+    pub data: Vec<u8>,
+}
+
 #[derive(Debug)]
 pub enum SessionEvent {
     Connecting,
@@ -135,6 +146,10 @@ pub enum SessionEvent {
     RemoteClipboard {
         text: String,
     },
+    /// The remote pointer is not part of the picture: show this one where the mouse is, or
+    /// this computer's own while it is `None`. Backends whose picture has the pointer in it
+    /// never send this.
+    RemotePointer(Option<PointerImage>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

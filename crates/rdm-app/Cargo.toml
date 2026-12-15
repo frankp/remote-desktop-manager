@@ -11,6 +11,7 @@ path = "src/main.rs"
 rdm-core = { path = "../rdm-core" }
 rdm-session = { path = "../rdm-session" }
 rdm-rdp = { path = "../rdm-rdp" }
+rdm-gliff = { path = "../rdm-gliff" }
 gpui-kit = "1"
 tokio = { workspace = true }
 anyhow = { workspace = true }
