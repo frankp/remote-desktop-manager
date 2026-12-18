@@ -30,7 +30,10 @@ const TAB_BAR_HEIGHT: f32 = 34.;
 const TOOLBAR_HEIGHT: f32 = 38.;
 const STATUS_BAR_HEIGHT: f32 = 26.;
 
-actions!(rdm, [QuickConnect, ToggleFullScreen]);
+actions!(
+    rdm,
+    [QuickConnect, ToggleFullScreen, MoveToNewWindow, MoveToTab]
+);
 
 /// App-wide shortcuts: Cmd on macOS, Ctrl elsewhere.
 pub fn bind_keys(cx: &mut App) {
@@ -252,6 +255,51 @@ enum ImportOutcome {
 struct Tab {
     connection_id: String,
     view: Entity<SessionView>,
+    /// Set when the session has a window of its own instead of a tab in the main window.
+    separate: Option<Separate>,
+}
+
+/// A session's own window. The handle arrives once the window has opened.
+struct Separate {
+    window: Option<AnyWindowHandle>,
+}
+
+/// The root of a session's own window. What it shows comes from the main window's app,
+/// which keeps every session, tab or window, in one list.
+pub struct SessionWindow {
+    app: WeakEntity<RdmApp>,
+    connection_id: String,
+}
+
+impl SessionWindow {
+    fn new(
+        app: Entity<RdmApp>,
+        connection_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        cx.observe(&app, |_, _, cx| cx.notify()).detach();
+        // Closing the window ends the session, like closing its tab.
+        let weak = app.downgrade();
+        let id = connection_id.clone();
+        window.on_window_should_close(cx, move |_, cx| {
+            let _ = weak.update(cx, |app, cx| app.forget_separate(&id, cx));
+            true
+        });
+        Self {
+            app: app.downgrade(),
+            connection_id,
+        }
+    }
+}
+
+impl Render for SessionWindow {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let id = self.connection_id.clone();
+        self.app
+            .update(cx, |app, cx| app.render_separate(&id, window, cx))
+            .unwrap_or_else(|_| div().into_any_element())
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -348,6 +396,8 @@ pub struct RdmApp {
     show_bar: bool,
     /// Debug builds only: keeps the full-screen layout without the window being full screen.
     test_full_screen: bool,
+    /// The window this app draws; sessions moved to windows of their own have others.
+    main_window: AnyWindowHandle,
 }
 
 fn input(
@@ -533,7 +583,25 @@ impl RdmApp {
             full_screen: false,
             show_bar: false,
             test_full_screen: false,
+            main_window: window.window_handle(),
         };
+        // Sessions in windows of their own belong to this window, and close with it.
+        cx.on_release(|this, cx| {
+            let windows: Vec<_> = this
+                .tabs
+                .iter()
+                .filter_map(|tab| tab.separate.as_ref()?.window)
+                .collect();
+            for tab in &this.tabs {
+                tab.view.read(cx).disconnect();
+            }
+            cx.defer(move |cx| {
+                for handle in windows {
+                    let _ = handle.update(cx, |_, window, _| window.remove_window());
+                }
+            });
+        })
+        .detach();
         // Follows the window however it enters or leaves full screen, including the
         // system's own button and shortcut.
         cx.observe_window_bounds(window, |this, window, cx| {
@@ -610,6 +678,34 @@ impl RdmApp {
                             this.test_full_screen = true;
                             this.show_bar |= bar;
                             cx.notify();
+                        })
+                        .ok();
+                    })
+                    .detach();
+                }
+                // Moves the session in front to a window of its own once it has had time to
+                // connect, and with "back:N", back to a tab N seconds later.
+                ("window" | "back", _) => {
+                    let back = verb == "back";
+                    let seconds = argument.parse().unwrap_or(6);
+                    cx.spawn(async move |this, cx| {
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_secs(seconds))
+                            .await;
+                        this.update(cx, |this, cx| {
+                            if back {
+                                if let Some(index) =
+                                    this.tabs.iter().position(|t| t.separate.is_some())
+                                {
+                                    this.move_to_tab(index, cx);
+                                }
+                            } else {
+                                this.in_main_window(cx, |this, window, cx| {
+                                    if let Some(index) = this.active_tab {
+                                        this.move_to_new_window(index, window, cx);
+                                    }
+                                });
+                            }
                         })
                         .ok();
                     })
@@ -732,6 +828,20 @@ impl RdmApp {
 
     /// Puts keyboard focus back on the session in front, or on the window itself.
     fn restore_focus(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if window.window_handle().window_id() != self.main_window.window_id() {
+            // A session's own window: its session.
+            let handle = window.window_handle().window_id();
+            if let Some(tab) = self.tabs.iter().find(|tab| {
+                tab.separate
+                    .as_ref()
+                    .and_then(|s| s.window)
+                    .is_some_and(|w| w.window_id() == handle)
+            }) {
+                let focus = tab.view.read(cx).focus_handle(cx);
+                window.focus(&focus, cx);
+            }
+            return;
+        }
         match self.active_tab {
             Some(index) => {
                 let focus = self.tabs[index].view.read(cx).focus_handle(cx);
@@ -1031,6 +1141,15 @@ impl RdmApp {
     }
 
     fn activate_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(separate) = &self.tabs[index].separate {
+            // Bring its own window to the front instead.
+            if let Some(handle) = separate.window {
+                cx.defer(move |cx| {
+                    let _ = handle.update(cx, |_, window, _| window.activate_window());
+                });
+            }
+            return;
+        }
         self.active_tab = Some(index);
         self.selected = Some(self.tabs[index].connection_id.clone());
         self.restore_focus(window, cx);
@@ -1294,6 +1413,7 @@ impl RdmApp {
         self.tabs.push(Tab {
             connection_id: connection.id.clone(),
             view,
+            separate: None,
         });
         self.selected = Some(connection.id.clone());
         self.editor = None;
@@ -1314,16 +1434,16 @@ impl RdmApp {
         if index >= self.tabs.len() {
             return;
         }
-        let tab = self.tabs.remove(index);
-        tab.view.read(cx).disconnect();
-        self.active_tab = match self.active_tab {
-            Some(active) if active > index => Some(active - 1),
-            Some(active) if active == index && !self.tabs.is_empty() => {
-                Some(active.min(self.tabs.len() - 1))
-            }
-            Some(active) if active == index => None,
-            other => other,
-        };
+        let tab = self.remove_tab(index, cx);
+        if let Some(handle) = tab.separate.and_then(|s| s.window) {
+            cx.defer(move |cx| {
+                let _ = handle.update(cx, |_, window, _| window.remove_window());
+            });
+        }
+        if window.window_handle().window_id() != self.main_window.window_id() {
+            cx.notify();
+            return;
+        }
         if !self.has_dialog() {
             self.restore_focus(window, cx);
         }
@@ -1332,6 +1452,166 @@ impl RdmApp {
             window.toggle_fullscreen();
         }
         cx.notify();
+    }
+
+    /// Takes a session out of the list and ends it, keeping the tab in front where it was.
+    fn remove_tab(&mut self, index: usize, cx: &mut Context<Self>) -> Tab {
+        let tab = self.tabs.remove(index);
+        tab.view.read(cx).disconnect();
+        self.active_tab = match self.active_tab {
+            Some(active) if active > index => Some(active - 1),
+            Some(active) if active == index => self.nearest_tab(index),
+            other => other,
+        };
+        tab
+    }
+
+    /// The tab in the main window closest to where `index` was, if any is left.
+    fn nearest_tab(&self, index: usize) -> Option<usize> {
+        let in_main = |i: &usize| self.tabs[*i].separate.is_none();
+        (index..self.tabs.len())
+            .find(in_main)
+            .or_else(|| (0..index.min(self.tabs.len())).rev().find(in_main))
+    }
+
+    /// The user closed a session's own window: the session ends with it.
+    fn forget_separate(&mut self, connection_id: &str, cx: &mut Context<Self>) {
+        if let Some(index) = self
+            .tabs
+            .iter()
+            .position(|tab| tab.connection_id == connection_id && tab.separate.is_some())
+        {
+            self.remove_tab(index, cx);
+            cx.notify();
+        }
+    }
+
+    /// Moves a session from its tab into a window of its own, the size of the session now,
+    /// so the remote desktop keeps its size.
+    fn move_to_new_window(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.get_mut(index) else {
+            return;
+        };
+        if tab.separate.is_some() {
+            return;
+        }
+        tab.separate = Some(Separate { window: None });
+        let view = tab.view.clone();
+        let id = tab.connection_id.clone();
+        let title = view.read(cx).title.to_string();
+        let (width, height) = view.read(cx).view_size();
+        view.update(cx, |view, _| view.leave_window(window));
+        if self.active_tab == Some(index) {
+            self.active_tab = self.nearest_tab(index);
+        }
+        if self.active_tab.is_none() && window.is_fullscreen() {
+            window.toggle_fullscreen();
+        }
+        self.restore_focus(window, cx);
+
+        let mut options = TitleBar::window_options();
+        options.titlebar.get_or_insert_default().title = Some(title.into());
+        if let Some(titlebar) = options.titlebar.as_mut() {
+            titlebar.traffic_light_position = Some(point(px(12.), px(12.)));
+        }
+        let content = size(
+            px(width.max(480.)),
+            px(height.max(320.) + HEADER_HEIGHT + TOOLBAR_HEIGHT),
+        );
+        // Beside the main window where it fits, so both stay in view.
+        let main = window.bounds();
+        options.window_bounds = Some(WindowBounds::Windowed(Bounds {
+            origin: main.origin + point(px(40.), px(40.)),
+            size: content,
+        }));
+        options.window_min_size = Some(size(px(480.), px(320.)));
+        let app = cx.entity();
+        let opening = gpui_kit::open_window(options, cx, {
+            let id = id.clone();
+            move |window, cx| {
+                view.update(cx, |view, cx| view.enter_window(window, cx));
+                cx.new(|cx| SessionWindow::new(app, id, window, cx))
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            let opened = opening.await;
+            this.update(cx, |this, cx| {
+                let tab = this
+                    .tabs
+                    .iter_mut()
+                    .find(|tab| tab.connection_id == id && tab.separate.is_some());
+                match (opened, tab) {
+                    (Ok((handle, _)), Some(tab)) => {
+                        tab.separate = Some(Separate {
+                            window: Some(handle),
+                        })
+                    }
+                    // Closed while the window was opening.
+                    (Ok((handle, _)), None) => cx.defer(move |cx| {
+                        let _ = handle.update(cx, |_, window, _| window.remove_window());
+                    }),
+                    (Err(error), _) => {
+                        tracing::warn!(%error, "could not open a window for the session");
+                        this.notice = Some(format!("A new window could not be opened: {error:#}"));
+                        if let Some(index) = this.tab_for(&id) {
+                            this.move_to_tab(index, cx);
+                        }
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Puts a session from its own window back in a tab of the main window, in front.
+    fn move_to_tab(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.get_mut(index) else {
+            return;
+        };
+        let Some(separate) = tab.separate.take() else {
+            return;
+        };
+        let view = tab.view.clone();
+        let main = self.main_window;
+        let app = cx.entity();
+        cx.defer(move |cx| {
+            if let Some(handle) = separate.window {
+                let _ = handle.update(cx, |_, window, cx| {
+                    view.update(cx, |view, _| view.leave_window(window));
+                    window.remove_window();
+                });
+            }
+            let _ = main.update(cx, |_, window, cx| {
+                window.activate_window();
+                view.update(cx, |view, cx| view.enter_window(window, cx));
+                app.update(cx, |this, cx| {
+                    if let Some(index) = this.tabs.iter().position(|tab| tab.view == view) {
+                        this.activate_tab(index, window, cx);
+                    }
+                });
+            });
+        });
+        cx.notify();
+    }
+
+    /// Runs `f` in the main window, brought to the front: for what a session's own window
+    /// asks of it, such as signing in again.
+    fn in_main_window(
+        &self,
+        cx: &mut Context<Self>,
+        f: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) {
+        let main = self.main_window;
+        let app = cx.entity();
+        cx.defer(move |cx| {
+            let _ = main.update(cx, |_, window, cx| {
+                window.activate_window();
+                app.update(cx, |this, cx| f(this, window, cx));
+            });
+        });
     }
 
     fn disconnect(&mut self, connection_id: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -2237,6 +2517,9 @@ impl RdmApp {
                     .on_click(cx.listener(|this, _, window, cx| this.show_library(window, cx))),
             );
         for (index, session) in self.tabs.iter().enumerate() {
+            if session.separate.is_some() {
+                continue;
+            }
             let view = session.view.read(cx);
             let stripe = self
                 .tag_for(&session.connection_id, cx)
@@ -2295,6 +2578,33 @@ impl RdmApp {
             .connection(&id)
             .is_some_and(|connection| connection.protocol == Protocol::Gliff);
         let size = view.remote_size();
+        let separate = tab.separate.is_some();
+        // Moves the session between a tab and a window of its own.
+        let move_button = || {
+            let (id, label, tip): (&'static str, &'static str, &'static str) = if separate {
+                (
+                    "move-to-tab",
+                    "Move to tab",
+                    "Put this session back in a tab of the main window",
+                )
+            } else {
+                (
+                    "new-window",
+                    "New window",
+                    "Move this session to a window of its own",
+                )
+            };
+            button(id, label, Kind::Plain, &c)
+                .h(px(26.))
+                .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    if separate {
+                        this.move_to_tab(index, cx);
+                    } else {
+                        this.move_to_new_window(index, window, cx);
+                    }
+                }))
+        };
         let chip = |text: String| {
             div()
                 .px(px(7.))
@@ -2364,6 +2674,7 @@ impl RdmApp {
                         },
                     )))
                 })
+                .child(move_button())
                 .child(
                     button("full-screen", "Full screen", Kind::Plain, &c)
                         .h(px(26.))
@@ -2397,10 +2708,18 @@ impl RdmApp {
                 .child(
                     button("sign-in-again", if gliff { "Connect again" } else { "Sign in again" }, Kind::Primary, &c)
                         .h(px(26.))
-                        .on_click(cx.listener(move |this, _, window, cx| this.sign_in_again(&id, window, cx))),
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            if separate {
+                                // Any sign-in prompt is in the main window, and so is the new session.
+                                let id = id.clone();
+                                this.in_main_window(cx, move |this, window, cx| this.sign_in_again(&id, window, cx));
+                            } else {
+                                this.sign_in_again(&id, window, cx)
+                            }
+                        })),
                 )
                 .child(
-                    button("close-ended", "Close tab", Kind::Plain, &c)
+                    button("close-ended", if separate { "Close window" } else { "Close tab" }, Kind::Plain, &c)
                         .h(px(26.))
                         .on_click(cx.listener(move |this, _, window, cx| this.close_tab(index, window, cx))),
                 ),
@@ -4251,6 +4570,75 @@ impl RdmApp {
             })
     }
 
+    /// What a session's own window shows: its title bar and toolbar above the session, or
+    /// the session alone in full screen.
+    fn render_separate(
+        &mut self,
+        connection_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let c = theme::colors(cx);
+        let Some(index) = self
+            .tabs
+            .iter()
+            .position(|tab| tab.connection_id == connection_id && tab.separate.is_some())
+        else {
+            return div().size_full().bg(c.bg).into_any_element();
+        };
+        let title = self.tabs[index].view.read(cx).title.clone();
+        let body = if window.is_fullscreen() {
+            self.render_full_screen(index, cx).into_any_element()
+        } else {
+            div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .child(
+                    TitleBar::new()
+                        .h(px(HEADER_HEIGHT))
+                        .bg(c.panel)
+                        .border_color(c.line)
+                        .child(
+                            div()
+                                .flex_1()
+                                .flex()
+                                .justify_center()
+                                .pr(px(80.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(c.strong)
+                                .child(title),
+                        ),
+                )
+                .child(self.render_session_toolbar(index, cx))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .child(self.tabs[index].view.clone()),
+                )
+                .into_any_element()
+        };
+        div()
+            .id("session-window")
+            .size_full()
+            .bg(c.bg)
+            .text_color(c.text)
+            .font_family(SANS)
+            .text_size(px(13.))
+            .on_action(cx.listener(|this, _: &ToggleFullScreen, window, cx| {
+                this.toggle_full_screen(window, cx)
+            }))
+            .on_action(cx.listener(move |this, _: &menus::Disconnect, window, cx| {
+                this.close_tab(index, window, cx)
+            }))
+            .on_action(cx.listener(move |this, _: &MoveToTab, _, cx| this.move_to_tab(index, cx)))
+            .on_action(|_: &menus::Minimize, window, _| window.minimize_window())
+            .on_action(|_: &menus::Zoom, window, _| window.zoom_window())
+            .child(body)
+            .into_any_element()
+    }
+
     fn render_status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let c = theme::colors(cx);
         let text = match self.active_tab.map(|i| &self.tabs[i]) {
@@ -4363,6 +4751,11 @@ impl Render for RdmApp {
                 el.on_action(cx.listener(move |this, _: &menus::Disconnect, window, cx| {
                     this.close_tab(index, window, cx)
                 }))
+                .on_action(cx.listener(
+                    move |this, _: &MoveToNewWindow, window, cx| {
+                        this.move_to_new_window(index, window, cx)
+                    },
+                ))
             })
             .on_action(cx.listener(|this, _: &ToggleFullScreen, window, cx| {
                 this.toggle_full_screen(window, cx)
