@@ -442,15 +442,16 @@ async fn session(
                 ..
             } if !private && pointer_fits(width, height, argb_len) => {
                 let pixels = reader.read_payload(argb_len).await?;
-                let _ = backend
-                    .events
-                    .send(SessionEvent::RemotePointer(Some(PointerImage {
-                        width,
-                        height,
-                        hot_x,
-                        hot_y,
-                        data: straight_alpha(&pixels),
-                    })));
+                // Hyprland sends a blank shape when it has none to share: this computer's
+                // own pointer shows then, or there would be none at all.
+                let image = has_visible_shape(&pixels).then(|| PointerImage {
+                    width,
+                    height,
+                    hot_x,
+                    hot_y,
+                    data: straight_alpha(&pixels),
+                });
+                let _ = backend.events.send(SessionEvent::RemotePointer(image));
             }
             // Any payload left unread is skipped by the reader.
             other => {
@@ -476,6 +477,16 @@ fn valid_size(width: u32, height: u32) -> bool {
 fn pointer_fits(width: u32, height: u32, bytes: u32) -> bool {
     let side = 1..=MAX_POINTER_SIDE;
     side.contains(&width) && side.contains(&height) && bytes == width * height * 4
+}
+
+/// Whether a pointer image shows anything: not fully transparent, nor one flat colour.
+fn has_visible_shape(pixels: &[u8]) -> bool {
+    let mut pixels = pixels.chunks_exact(4);
+    let Some(first) = pixels.next() else {
+        return false;
+    };
+    let opaque = first[3] != 0 || pixels.clone().any(|p| p[3] != 0);
+    opaque && !pixels.all(|p| p == first)
 }
 
 /// Wayland multiplies colours by their alpha; the app wants them as they were.
@@ -568,6 +579,16 @@ fn now_ms() -> u64 {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn blank_pointer_shapes_are_not_shown() {
+        assert!(!has_visible_shape(&[]));
+        assert!(!has_visible_shape(&[0; 48 * 48 * 4]));
+        assert!(!has_visible_shape(&[255, 0, 0, 255].repeat(16)));
+        let mut arrow = vec![0; 16 * 4];
+        arrow[..4].copy_from_slice(&[255, 255, 255, 255]);
+        assert!(has_visible_shape(&arrow));
+    }
     use super::*;
 
     fn params(target: &str) -> GliffParams {
