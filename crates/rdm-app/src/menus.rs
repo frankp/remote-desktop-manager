@@ -4,7 +4,7 @@ use gpui_kit::component::input::{Copy, Cut, Paste, Redo, SelectAll, Undo};
 use gpui_kit::*;
 use rdm_core::ThemeChoice;
 
-use crate::app::{QuickConnect, ToggleFullScreen};
+use crate::app::{MoveToNewWindow, MoveToTab, QuickConnect, ToggleFullScreen};
 
 pub const APP_NAME: &str = "Remote Desktop Manager";
 
@@ -106,7 +106,7 @@ fn menus(theme: ThemeChoice) -> Vec<Menu> {
             MenuItem::action("Exit", Quit),
         ]);
     }
-    let view = Menu::new("View").items([
+    let mut view_items = vec![
         MenuItem::action("Connection Library", ShowLibrary),
         MenuItem::submenu(appearance),
         MenuItem::separator(),
@@ -118,7 +118,16 @@ fn menus(theme: ThemeChoice) -> Vec<Menu> {
             },
             ToggleFullScreen,
         ),
-    ]);
+    ];
+    // macOS has these in its Window menu.
+    if !mac {
+        view_items.extend([
+            MenuItem::separator(),
+            MenuItem::action("Move Session to New Window", MoveToNewWindow),
+            MenuItem::action("Move Session to Tab", MoveToTab),
+        ]);
+    }
+    let view = Menu::new("View").items(view_items);
     if mac {
         vec![
             Menu::new(APP_NAME).items([
@@ -150,6 +159,9 @@ fn menus(theme: ThemeChoice) -> Vec<Menu> {
             Menu::new("Window").items([
                 MenuItem::action("Minimize", Minimize),
                 MenuItem::action("Zoom", Zoom),
+                MenuItem::separator(),
+                MenuItem::action("Move Session to New Window", MoveToNewWindow),
+                MenuItem::action("Move Session to Tab", MoveToTab),
             ]),
         ]
     } else {

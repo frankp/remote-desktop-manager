@@ -148,6 +148,8 @@ pub struct SessionView {
     certificate: Option<(CertificateInfo, flume::Sender<bool>)>,
     /// Fingerprint the user trusted for this endpoint on an earlier visit.
     trusted_fingerprint: Option<String>,
+    /// Focus and blur handlers, tied to the window the view is in.
+    _focus_listeners: Vec<Subscription>,
 }
 
 /// Debug builds only: stands in for the OS clipboard, so automated runs leave the real one alone.
@@ -176,19 +178,7 @@ impl SessionView {
         let session = Arc::new(session);
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
-
-        // Losing focus means key-up events go elsewhere, so let go of everything now.
-        cx.on_blur(&focus, window, |this, _, _| {
-            this.has_focus = false;
-            this.release_input();
-        })
-        .detach();
-        // Coming back to the session is when text copied elsewhere is most likely to be pasted.
-        cx.on_focus(&focus, window, |this, _, cx| {
-            this.has_focus = true;
-            this.sync_clipboard(cx);
-        })
-        .detach();
+        let focus_listeners = Self::focus_listeners(&focus, window, cx);
 
         Self::listen(&session, 0, cx);
 
@@ -247,7 +237,62 @@ impl SessionView {
             resolution,
             certificate: None,
             trusted_fingerprint,
+            _focus_listeners: focus_listeners,
         }
+    }
+
+    fn focus_listeners(
+        focus: &FocusHandle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<Subscription> {
+        vec![
+            // Losing focus means key-up events go elsewhere, so let go of everything now.
+            cx.on_blur(focus, window, |this, _, _| {
+                this.has_focus = false;
+                this.release_input();
+            }),
+            // Coming back to the session is when text copied elsewhere is most likely to be
+            // pasted.
+            cx.on_focus(focus, window, |this, _, cx| {
+                this.has_focus = true;
+                this.sync_clipboard(cx);
+            }),
+        ]
+    }
+
+    /// Lets go of the window the view was shown in, before it moves to another: its pictures
+    /// leave that window's GPU memory, and the pointer shows again.
+    pub fn leave_window(&mut self, window: &mut Window) {
+        self.release_input();
+        for (_, _, image) in self.tiles.pictures() {
+            let _ = window.drop_image(image);
+        }
+        for image in self.stale.drain(..) {
+            let _ = window.drop_image(image);
+        }
+        if let Pointer::Remote { image, .. } = &self.pointer {
+            let _ = window.drop_image(image.clone());
+        }
+        self.hovered = false;
+        if self.cursor_hidden {
+            cursor::set_hidden(false);
+            self.cursor_hidden = false;
+        }
+    }
+
+    /// Shows the view in a window, with keyboard focus.
+    pub fn enter_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self._focus_listeners = Self::focus_listeners(&self.focus, window, cx);
+        window.focus(&self.focus, cx);
+        self.has_focus = true;
+        cx.notify();
+    }
+
+    /// The size of the view in points, as last painted.
+    pub fn view_size(&self) -> (f32, f32) {
+        let (width, height, _) = self.view_points.get();
+        (width, height)
     }
 
     /// Forwards a connection's events and frames to this view, for as long as it is the
